@@ -29,7 +29,7 @@ const CS = (() => {
     const RUNNER = "/usr/local/sbin/cloud-sync-run";
     const CRON = "/etc/cron.d/cloud-sync";
     const RUNNER_VERSION = 2;
-    const PLUGIN_VERSION = "1.1.0";
+    const PLUGIN_VERSION = "1.1.1";
 
     /* ---------- process helpers ---------- */
 

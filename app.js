@@ -1199,8 +1199,17 @@ PAGES.settings = () => {
                     h("td", {}, h("div", { class: "name" }, "Scheduler (cron)"), h("div", { class: "sub mono" }, P.CRON)),
                     h("td", {}, h("span", { class: "row tight" }, h("span", { class: `dot ${e.cron === "active" ? "ok" : "bad"}` }), e.cron === "active" ? "Running" : "Not running",
                         h("span", { class: "muted" }, `· ${e.cronEnabled === "enabled" ? "starts at boot" : "doesn't start at boot"}`))),
-                    h("td", { class: "act" }, e.cron === "active" && e.cronEnabled === "enabled" ? null
-                        : btn("Start and enable", () => act("cron", async () => { await CS.cronService("enable"); await CS.cronService("start") }, "Scheduler started", "env"), { ic: "play", disabled: S.busy.cron }))),
+                    h("td", { class: "act" }, h("div", { class: "row tight end" },
+                        e.cron === "active"
+                            ? btn("Stop cron", () => confirmModal("Stop cron service", "This stops the shared cron service for the entire NAS container, including non-Cloud Sync cron jobs. Running jobs are not stopped; stopping cron does not disable it at boot.", "Stop cron", async () => {
+                                await CS.cronService("stop"); await load("env");
+                            }), { disabled: S.busy.cron })
+                            : btn("Start cron", () => act("cron", () => CS.cronService("start"), "Cron started", "env"), { ic: "play", disabled: S.busy.cron }),
+                        e.cronEnabled === "enabled"
+                            ? btn("Disable at boot", () => confirmModal("Disable cron at boot", "This disables the shared cron service at boot for the entire NAS container, including non-Cloud Sync cron jobs. It does not stop cron now.", "Disable cron", async () => {
+                                await CS.cronService("disable"); await load("env");
+                            }), { disabled: S.busy.cron })
+                            : btn("Enable at boot", () => act("cron", () => CS.cronService("enable"), "Cron enabled at boot", "env"), { disabled: S.busy.cron })))),
                 h("tr", {},
                     h("td", {}, h("div", { class: "name" }, "Server time"), h("div", { class: "sub" }, "Used for all schedules")),
                     h("td", {}, `${fmtWall(toWall(nowSec()))} (${tzLabel()})`, Math.abs(e.clockSkew) > 120 ? h("div", { class: "sub" }, `This browser's clock is ${fmtDur(Math.abs(e.clockSkew))} off from the server.`) : null),
