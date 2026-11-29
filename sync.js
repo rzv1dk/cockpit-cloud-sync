@@ -28,7 +28,8 @@ const CS = (() => {
     const RUN = "/run/cloud-sync";
     const RUNNER = "/usr/local/sbin/cloud-sync-run";
     const CRON = "/etc/cron.d/cloud-sync";
-    const RUNNER_VERSION = 1;
+    const RUNNER_VERSION = 2;
+    const PLUGIN_VERSION = "1.1.0";
 
     /* ---------- process helpers ---------- */
 
@@ -114,6 +115,7 @@ echo "rclonePath=$p"
 [ -n "$p" ] && echo "rclone=$("$p" version 2>/dev/null | head -n1)"
 echo "runner=$(sed -n 's/^# version: \\([0-9]*\\)$/\\1/p' ${RUNNER} 2>/dev/null | head -n1)"
 [ -f ${JOBS} ] && echo "setup=1"
+[ -f ${ETC}/schedule-disabled ] && echo "schedulePaused=1"
 echo "cron=$(systemctl is-active cron 2>/dev/null)"
 echo "cronEnabled=$(systemctl is-enabled cron 2>/dev/null)"
 echo "tz=$(date +%z)"
@@ -132,6 +134,7 @@ exit 0`;
             runner: e.runner ? Number(e.runner) : 0,
             runnerWanted: RUNNER_VERSION,
             setup: e.setup === "1",
+            schedulePaused: e.schedulePaused === "1",
             cron: e.cron || "unknown",
             cronEnabled: e.cronEnabled || "unknown",
             tzOffset: m ? (m[1] === "-" ? -1 : 1) * (Number(m[2]) * 60 + Number(m[3])) : -new Date().getTimezoneOffset(),
@@ -162,6 +165,10 @@ mkdir -p "$LIB" "$LOGS/$id" "$RUN"
 record() { # status rc start end ts stats
     printf '%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\n' "$id" "$3" "$4" "$1" "$2" "$trigger" "$5" "$6" >> "$LIB/history.tsv"
 }
+
+if [[ $trigger == schedule && -e $ETC/schedule-disabled ]]; then
+    t=$(date +%s); record skipped "" "$t" "$t" "" ""; exit 0
+fi
 
 exec 9>"$RUN/$id.lock"
 if ! flock -n 9; then
@@ -234,6 +241,12 @@ exit "$rc"
         await run(["mkdir", "-p", "/usr/local/sbin"]);
         await writeFile(RUNNER, RUNNER_SCRIPT, "0755");
     }
+    async function setSchedulePaused(paused) {
+        await installRunner();
+        return sh(paused
+            ? 'test -d "$1"; touch "$1/schedule-disabled"; chmod 0600 "$1/schedule-disabled"'
+            : 'rm -f -- "$1/schedule-disabled"', [ETC]);
+    }
 
     /* ---------- rclone install ---------- */
 
@@ -258,6 +271,52 @@ python3 -I -m zipfile -e "$z" x
 install -m 0755 "x/rclone-$v-linux-$a/rclone" /usr/local/bin/rclone
 /usr/local/bin/rclone version | head -n1`;
     const installLatest = () => sh(LATEST_SCRIPT);
+
+    /* Version checks and plugin updates run as the logged-in Cockpit user. */
+    async function latestRclone() {
+        const out = await sh("curl -fsSL --connect-timeout 10 --max-time 20 --proto '=https' https://downloads.rclone.org/version.txt", [], { admin: false });
+        const m = /^rclone\s+v(\d+\.\d+\.\d+)\s*$/.exec(out.trim());
+        if (!m) fail("Could not read the latest rclone version.");
+        return m[1];
+    }
+    async function latestPlugin() {
+        const out = await sh("curl -fsSL --connect-timeout 10 --max-time 20 --proto '=https' https://raw.githubusercontent.com/rzv1dk/cockpit-cloud-sync/main/VERSION", [], { admin: false });
+        const v = out.trim();
+        if (!/^\d+\.\d+\.\d+$/.test(v)) fail("Could not read the latest Cloud Sync version.");
+        return v;
+    }
+    function compareVersions(a, b) {
+        const parse = v => /^v?(\d+)\.(\d+)\.(\d+)$/.exec(v || "");
+        const x = parse(a), y = parse(b);
+        if (!x || !y) return null;
+        for (let i = 1; i <= 3; i++) {
+            if (Number(x[i]) !== Number(y[i])) return Number(x[i]) > Number(y[i]) ? 1 : -1;
+        }
+        return 0;
+    }
+    const UPDATE_PLUGIN_SCRIPT = `set -euo pipefail
+dest="$HOME/.local/share/cockpit/cloud-sync"
+backups="$HOME/.local/share/cockpit/cloud-sync-backups"
+test -d "$dest" && test ! -L "$dest" || { echo "Cloud Sync user installation not found" >&2; exit 1; }
+mkdir -p "$backups"
+exec 9>"$backups/update.lock"
+flock -n 9 || { echo "A Cloud Sync update is already running" >&2; exit 1; }
+tmp=$(mktemp -d "$backups/.download.XXXXXXXX")
+trap 'rm -rf -- "$tmp"' EXIT
+timeout 90 git -c credential.helper= clone --quiet --depth 1 --single-branch --branch main https://github.com/rzv1dk/cockpit-cloud-sync.git "$tmp/repo"
+files=(app.js sync.js app.css index.html manifest.json README.md VERSION)
+for f in "\${files[@]}"; do
+    test -f "$tmp/repo/$f" && test ! -L "$tmp/repo/$f" || { echo "Missing or invalid update file: $f" >&2; exit 1; }
+done
+grep -Eq '^[0-9]+\\.[0-9]+\\.[0-9]+$' "$tmp/repo/VERSION" || { echo "Invalid plugin version" >&2; exit 1; }
+backup=$(mktemp -d "$backups/backup.XXXXXXXX")
+for f in "\${files[@]}"; do
+    if [ -e "$dest/$f" ]; then cp -p -- "$dest/$f" "$backup/$f"; fi
+    install -m 0644 -- "$tmp/repo/$f" "$tmp/$f"
+done
+for f in "\${files[@]}"; do mv -f -- "$tmp/$f" "$dest/$f"; done
+printf 'Installed Cloud Sync %s; previous files saved to %s\\n' "$(cat "$dest/VERSION")" "$backup"`;
+    const updatePlugin = () => sh(UPDATE_PLUGIN_SCRIPT, [], { admin: false });
 
     /* ---------- remotes (rclone.conf) ---------- */
 
@@ -640,7 +699,8 @@ exit 0`;
     return {
         PATHS: { ETC, CONF, JOBS, JOBDIR, LIB, LOGS, RUN, RUNNER, CRON },
         DOW, METHODS,
-        loadEnv, setup, installRunner, installApt, installLatest, cronService,
+        loadEnv, setup, installRunner, setSchedulePaused, installApt, installLatest, cronService,
+        PLUGIN_VERSION, latestRclone, latestPlugin, compareVersions, updatePlugin,
         loadRemotes, saveRemote, deleteRemote, listDirs, testRemote, mkdir, about,
         loadJobs, applyJobs, newId, jobArgs, commandLine, versionsBase, resetBisync, deleteJobData,
         cronOf, describe, nextCron, parseCron, spec,

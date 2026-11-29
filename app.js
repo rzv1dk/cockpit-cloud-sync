@@ -158,6 +158,7 @@ const S = {
     sel: { jobs: new Set() }, q: { jobs: "", remotes: "" },
     logf: { job: "", result: "" },
     tests: {}, // remote -> { state: "pending"|"ok"|"bad", msg }
+    versions: { rclone: null, plugin: null, rcloneError: "", pluginError: "" },
     busy: {},
 };
 
@@ -473,12 +474,31 @@ function gate() {
 
 function installButtons() {
     const busy = S.busy.apt || S.busy.latest;
+    const cmp = CS.compareVersions(S.env?.rclone, S.versions.rclone);
     return [
-        btn(S.busy.latest ? "Installing…" : S.env?.rclone ? "Update to latest from rclone.org" : "Install latest from rclone.org",
-            () => act("latest", CS.installLatest, v => `Installed ${v.trim()}`, "env", "remotes"), { kind: "primary", ic: "download", disabled: busy }),
+        !S.env?.rclone || cmp === -1 ? btn(S.busy.latest ? "Installing…" : S.env?.rclone ? "Update from rclone.org" : "Install latest from rclone.org",
+            () => act("latest", CS.installLatest, v => `Installed ${v.trim()}`, "env", "remotes"), { kind: "primary", ic: "download", disabled: busy }) : null,
         btn(S.busy.apt ? "Installing…" : "Install Ubuntu package (apt)",
             () => act("apt", CS.installApt, "rclone installed from Ubuntu", "env", "remotes"), { ic: "download", disabled: busy, title: "Ubuntu's package is usually a few versions behind" }),
     ];
+}
+
+async function refreshVersions() {
+    S.busy.versions = true; render();
+    try {
+        await load("env");
+        const results = await Promise.allSettled([CS.latestRclone(), CS.latestPlugin()]);
+        for (const [i, key] of ["rclone", "plugin"].entries()) {
+            S.versions[key] = results[i].status === "fulfilled" ? results[i].value : null;
+            S.versions[`${key}Error`] = results[i].status === "rejected" ? results[i].reason.message : "";
+        }
+    } finally { delete S.busy.versions; render() }
+}
+function updateWebInterface() {
+    confirmModal("Update Cloud Sync", "Download and install the latest main branch from github.com/rzv1dk/cockpit-cloud-sync? This code can request administrator access. Existing plugin files will be backed up; jobs and credentials are not changed.", "Update from GitHub", async () => {
+        await CS.updatePlugin();
+        window.location.reload();
+    });
 }
 
 /* ---------------- pages ---------------- */
@@ -1141,18 +1161,40 @@ PAGES.settings = () => {
     const e = S.env;
     const P = CS.PATHS;
     const okb = (ok, yes, no) => ok ? badge(yes, "ok") : badge(no, "bad");
+    const rcloneCmp = CS.compareVersions(e.rclone, S.versions.rclone);
+    const pluginCmp = CS.compareVersions(CS.PLUGIN_VERSION, S.versions.plugin);
+    const versionText = (v, err, cmp) => err ? `Update check failed: ${err}` : !v ? "Not checked yet" :
+        cmp === null ? `Latest: ${v} (installed version could not be compared)` :
+        cmp < 0 ? `Update available: ${v}` : cmp === 0 ? `Up to date (${v})` : `Installed version is newer than ${v}`;
     return [head, errBanner("env"),
         h("div", { class: "panel" },
-            h("div", { class: "panel-title" }, icon("gear"), "Components"),
+            h("div", { class: "panel-title" }, icon("gear"), "Components", h("span", { class: "spacer" }),
+                btn(S.busy.versions ? "Checking…" : "Refresh versions", refreshVersions, { ic: "refresh", disabled: S.busy.versions })),
             h("table", { class: "grid" }, h("tbody", {},
                 h("tr", {},
                     h("td", {}, h("div", { class: "name" }, "rclone"), h("div", { class: "sub" }, "Transfers files to and from remotes")),
-                    h("td", {}, e.rclone ? [okb(true, e.rclone), h("div", { class: "sub mono" }, e.rclonePath)] : okb(false, "", "Not installed")),
+                    h("td", {}, e.rclone ? [okb(true, e.rclone), h("div", { class: "sub mono" }, e.rclonePath), h("div", { class: "sub" }, versionText(S.versions.rclone, S.versions.rcloneError, rcloneCmp))] : okb(false, "", "Not installed")),
                     h("td", { class: "act" }, h("div", { class: "row tight end" }, installButtons()))),
+                h("tr", {},
+                    h("td", {}, h("div", { class: "name" }, "Cloud Sync web interface"), h("div", { class: "sub" }, "Installed for the signed-in Cockpit user")),
+                    h("td", {}, badge(`Version ${CS.PLUGIN_VERSION}`, "ok"), h("div", { class: "sub" }, versionText(S.versions.plugin, S.versions.pluginError, pluginCmp))),
+                    h("td", { class: "act" }, btn("Update from GitHub", updateWebInterface, { ic: "download" }))),
                 h("tr", {},
                     h("td", {}, h("div", { class: "name" }, "Job runner"), h("div", { class: "sub mono" }, P.RUNNER)),
                     h("td", {}, e.runner ? okb(e.runner === e.runnerWanted, `Version ${e.runner}`, `Version ${e.runner} – update available`) : okb(false, "", "Not installed")),
                     h("td", { class: "act" }, btn(e.setup ? "Reinstall" : "Set up", () => act("setup", e.setup ? CS.installRunner : CS.setup, "Job runner installed", "env", "jobs"), { disabled: S.busy.setup || S.admin !== true }))),
+                h("tr", {},
+                    h("td", {}, h("div", { class: "name" }, "Cloud Sync schedules"), h("div", { class: "sub" }, "Controls Cloud Sync only, not system cron")),
+                    h("td", {}, e.schedulePaused ? badge("Paused / disabled", "bad") : badge("Enabled", "ok"),
+                        h("div", { class: "sub" }, "Pausing skips scheduled runs; manual runs remain available.")),
+                    h("td", { class: "act" }, h("div", { class: "row tight end" },
+                        btn(e.schedulePaused ? "Enable schedules" : "Pause and disable schedules",
+                            () => act("pause", () => CS.setSchedulePaused(!e.schedulePaused), e.schedulePaused ? "Cloud Sync schedules enabled" : "Cloud Sync schedules paused", "env", "status"),
+                            { disabled: !e.setup || S.busy.pause }),
+                        btn("Stop running jobs", () => confirmModal("Stop running Cloud Sync jobs", "Stop all currently running Cloud Sync jobs? Already copied or deleted files will not be rolled back.", "Stop jobs", async () => {
+                            await Promise.all(Object.keys(S.status?.running || {}).map(id => CS.stop(id)));
+                            await load("status");
+                        }), { disabled: !S.status || !Object.keys(S.status.running || {}).length })))),
                 h("tr", {},
                     h("td", {}, h("div", { class: "name" }, "Scheduler (cron)"), h("div", { class: "sub mono" }, P.CRON)),
                     h("td", {}, h("span", { class: "row tight" }, h("span", { class: `dot ${e.cron === "active" ? "ok" : "bad"}` }), e.cron === "active" ? "Running" : "Not running",

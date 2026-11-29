@@ -1,7 +1,14 @@
 # cockpit-cloud-sync
+
 # Cloud Sync – Cockpit plugin
 
 rclone backup and sync jobs on a cron schedule. Laid out like QNAP's backup app, with the same colours, layout and dark mode as the Storage Console plugin.
+
+## Version 1.1.0
+
+Settings includes a version refresh for rclone and Cloud Sync, an update button for the web interface, and Cloud Sync-only schedule controls. The rclone.org update button is shown when an update check finds a newer version (or when rclone is not installed). The GitHub updater downloads the main branch of `rzv1dk/cockpit-cloud-sync` as the signed-in Cockpit user, backs up the plugin files under `~/.local/share/cockpit/cloud-sync-backups/`, and reloads the page; it does not modify jobs or credentials. Only update if you trust that repository: the plugin can request administrative access. Git, curl, timeout and flock are required.
+
+Pausing Cloud Sync schedules persists across reboot and makes scheduled runs skip without stopping other cron tasks. It does not stop active jobs or prevent manual runs; use the separate Stop running jobs button if needed. Stopping a run cannot undo copies or deletions. A source mount check and protection against overlapping different jobs are still needed before enabling destructive syncs.
 
 Installed per user at `~/.local/share/cockpit/cloud-sync/` (built 2026-11-24). It shows up in Cockpit's menu after a reload.
 
