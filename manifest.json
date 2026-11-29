@@ -1,0 +1,13 @@
+{
+    "version": 0,
+    "requires": { "cockpit": "300" },
+    "menu": {
+        "index": {
+            "label": "Cloud Sync",
+            "order": 36,
+            "keywords": [
+                { "matches": ["rclone", "backup", "sync", "restore", "cloud", "s3", "b2", "sftp", "webdav", "schedule", "cron"] }
+            ]
+        }
+    }
+}
