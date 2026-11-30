@@ -28,8 +28,8 @@ const CS = (() => {
     const RUN = "/run/cloud-sync";
     const RUNNER = "/usr/local/sbin/cloud-sync-run";
     const CRON = "/etc/cron.d/cloud-sync";
-    const RUNNER_VERSION = 2;
-    const PLUGIN_VERSION = "1.1.1";
+    const RUNNER_VERSION = 3;
+    const PLUGIN_VERSION = "1.1.4";
 
     /* ---------- process helpers ---------- */
 
@@ -152,14 +152,182 @@ set -u
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 export HOME=\${HOME:-/root}
 umask 027
-ETC=${ETC} LIB=${LIB} LOGS=${LOGS} RUN=${RUN}
+ETC=/etc/cloud-sync LIB=/var/lib/cloud-sync LOGS=/var/log/cloud-sync RUN=/run/cloud-sync
+
+configuration() {
+    /usr/bin/python3 -I /dev/fd/3 "$@" 3<<'PYTHON'
+import contextlib
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+import uuid
+
+jobs_path = Path("/etc/cloud-sync/jobs.json")
+cron_path = Path("/etc/cron.d/cloud-sync")
+runner = "/usr/local/sbin/cloud-sync-run"
+job_id = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
+
+
+def mount_identity(path, source=False):
+    resolved = Path(path).resolve()
+    probe = resolved
+    if source and not probe.is_dir():
+        raise ValueError(f"Source directory is unavailable: {path}")
+    while not probe.exists():
+        probe = probe.parent
+    result = subprocess.run(
+        ["findmnt", "--json", "--target", str(probe), "-o", "TARGET,SOURCE,FSTYPE"],
+        capture_output=True, text=True, check=True, timeout=5,
+    )
+    mount, = json.loads(result.stdout)["filesystems"]
+    if mount["target"] == "/" and any(
+            p.parts[1:2] in (("mnt",), ("media",)) for p in (Path(path), resolved)):
+        raise ValueError(f"No data filesystem is mounted for {path}")
+    return mount
+
+
+def local_paths(args):
+    source, destination = args[2:4]
+    paths = [(source, True), (destination, False)]
+    paths += [(a.partition("=")[2], False) for a in args[4:] if a.startswith("--backup-dir=")]
+    return [(p, required) for p, required in paths if p.startswith("/")]
+
+
+def stage(path, data, mode):
+    with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".cloud-sync-", delete=False) as out:
+        try:
+            os.fchmod(out.fileno(), mode)
+            out.write(data)
+            out.flush()
+            os.fsync(out.fileno())
+        except BaseException:
+            os.unlink(out.name)
+            raise
+        return Path(out.name)
+
+
+def current_config():
+    return json.loads(jobs_path.read_text()) if jobs_path.exists() else {"jobs": []}
+
+
+def publish(current, jobs, arguments, cron):
+    generation = uuid.uuid4().hex
+    old_pins = current.get("mounts", {})
+    pins = {}
+    for ident, args in arguments.items():
+        if not job_id.fullmatch(ident) or len(args) < 4 or any(
+                not isinstance(arg, str) or any(c in arg for c in "\\r\\n\\0") for arg in args):
+            raise ValueError("Invalid job arguments.")
+        old = old_pins.get(ident, {})
+        pins[ident] = {path: old[path] if path in old else mount_identity(path, required)
+                       for path, required in local_paths(args)}
+
+    lines = []
+    for line in cron.splitlines():
+        if line.strip() and not line.startswith("#") and "=" not in line.split()[0]:
+            match = re.fullmatch(rf"([0-9*/,\\-]+(?: [0-9*/,\\-]+){{4}}) root {re.escape(runner)} ({job_id.pattern}) schedule(?: [a-f0-9]{{32}})?", line)
+            if not match or match[2] not in arguments:
+                raise ValueError("Invalid Cloud Sync schedule entry.")
+            line = f"{match[1]} root {runner} {match[2]} schedule {generation}"
+        elif not (not line.strip() or line.startswith("#") or line in (
+                "SHELL=/bin/sh", "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", 'MAILTO=""')):
+            raise ValueError("Unexpected Cloud Sync cron setting.")
+        lines.append(line)
+
+    bundle = {"version": 2, "jobs": jobs, "arguments": arguments, "mounts": pins, "generation": generation}
+    with contextlib.ExitStack() as cleanup:
+        config = stage(jobs_path, (json.dumps(bundle, indent=2) + "\\n").encode(), 0o600)
+        cleanup.callback(config.unlink, missing_ok=True)
+        old_cron = stage(cron_path, cron_path.read_bytes(), 0o644) if cron_path.exists() else None
+        if old_cron:
+            cleanup.callback(old_cron.unlink, missing_ok=True)
+        final_cron = "\\n".join(lines) + "\\n"
+        old_entries = [line for line in old_cron.read_text().splitlines()
+                       if re.match(r"^[0-9*/]", line)] if old_cron else []
+        transition = stage(cron_path, (final_cron + "\\n".join(old_entries) + "\\n").encode(), 0o644)
+        cleanup.callback(transition.unlink, missing_ok=True)
+        new_cron = stage(cron_path, final_cron.encode(), 0o644)
+        cleanup.callback(new_cron.unlink, missing_ok=True)
+        # Both schedules can coexist: only the published bundle's generation runs.
+        os.replace(transition, cron_path)
+        try:
+            os.replace(config, jobs_path)
+        except OSError:
+            if old_cron:
+                os.replace(old_cron, cron_path)
+            else:
+                cron_path.unlink()
+            raise
+        try:
+            os.replace(new_cron, cron_path)
+        except OSError:
+            # The transition file is also valid after the commit.
+            pass
+
+
+def main():
+    action = sys.argv[1]
+    if action in ("publish", "migrate"):
+        if os.geteuid() != 0:
+            raise ValueError("Administrative access is required.")
+        with open(jobs_path.parent / ".jobs.lock", "a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            current = current_config()
+            if action == "publish":
+                data = json.load(sys.stdin)
+                if data["expected"] != current.get("jobs", []):
+                    raise ValueError("Jobs changed in another session. Reload and retry.")
+                publish(current, data["jobs"], data["arguments"], data["cron"])
+            elif not current.get("generation"):
+                jobs = current["jobs"]
+                arguments = {}
+                for job in jobs:
+                    ident = job["id"]
+                    if not job_id.fullmatch(ident):
+                        raise ValueError("Invalid existing job ID.")
+                    arguments[ident] = (jobs_path.parent / "jobs" / f"{ident}.args").read_text().splitlines()
+                publish(current, jobs, arguments, cron_path.read_text() if cron_path.exists() else "")
+        return
+
+    ident, trigger, generation = sys.argv[2:]
+    current = current_config()
+    if trigger == "schedule" and generation != current.get("generation", ""):
+        return 3
+    if "arguments" in current:
+        args = current["arguments"].get(ident)
+        if not args:
+            raise ValueError("Job no longer exists.")
+        pins = current["mounts"][ident]
+    else:
+        args = (jobs_path.parent / "jobs" / f"{ident}.args").read_text().splitlines()
+        pins = None
+    for path, required in local_paths(args):
+        live = mount_identity(path, required)
+        if pins is not None and live != pins.get(path):
+            raise ValueError(f"Filesystem changed for {path}; check the expected mount before retrying.")
+    print("\\n".join(args))
+
+
+try:
+    sys.exit(main())
+except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
+    sys.exit(f"Cloud Sync configuration: {exc}")
+PYTHON
+}
 
 id=\${1:-}
+if [[ $id == --publish || $id == --migrate ]]; then
+    configuration "\${id#--}"
+    exit $?
+fi
 trigger=\${2:-manual}
 [[ $id =~ ^[a-z0-9][a-z0-9-]{0,63}$ ]] || { echo "cloud-sync-run: invalid job id" >&2; exit 2; }
 [[ $trigger =~ ^(schedule|manual|dryrun)$ ]] || trigger=manual
-args_file=$ETC/jobs/$id.args
-[[ -r $args_file ]] || { echo "cloud-sync-run: no such job: $id" >&2; exit 2; }
 mkdir -p "$LIB" "$LOGS/$id" "$RUN"
 
 record() { # status rc start end ts stats
@@ -170,12 +338,25 @@ if [[ $trigger == schedule && -e $ETC/schedule-disabled ]]; then
     t=$(date +%s); record skipped "" "$t" "$t" "" ""; exit 0
 fi
 
+selection=$(configuration select "$id" "$trigger" "\${3:-}" 2>&1)
+selection_rc=$?
+(( selection_rc == 3 )) && exit 0
+
 exec 9>"$RUN/$id.lock"
 if ! flock -n 9; then
     t=$(date +%s); record skipped "" "$t" "$t" "" ""; exit 0
 fi
 
-mapfile -t args < "$args_file"
+if (( selection_rc == 0 )); then
+    mapfile -t args <<< "$selection"
+else
+    t=$(date +%s)
+    ts=$(date +%Y%m%d-%H%M%S)
+    while [[ -e $LOGS/$id/$ts.log ]]; do sleep 1; ts=$(date +%Y%m%d-%H%M%S); done
+    printf '%s\\n' "$selection" > "$LOGS/$id/$ts.log"
+    record failed "$selection_rc" "$t" "$t" "$ts" ""
+    exit "$selection_rc"
+fi
 keep=30
 if [[ \${args[0]:-} == "#"* ]]; then
     [[ \${args[0]} =~ keep=([0-9]+) ]] && keep=\${BASH_REMATCH[1]}
@@ -286,7 +467,7 @@ install -m 0755 "x/rclone-$v-linux-$a/rclone" /usr/local/bin/rclone
         return v;
     }
     function compareVersions(a, b) {
-        const parse = v => /^v?(\d+)\.(\d+)\.(\d+)$/.exec(v || "");
+        const parse = v => /^v?(\d+)\.(\d+)\.(\d+)(?:-local)?$/.exec(v || "");
         const x = parse(a), y = parse(b);
         if (!x || !y) return null;
         for (let i = 1; i <= 3; i++) {
@@ -309,6 +490,9 @@ for f in "\${files[@]}"; do
     test -f "$tmp/repo/$f" && test ! -L "$tmp/repo/$f" || { echo "Missing or invalid update file: $f" >&2; exit 1; }
 done
 grep -Eq '^[0-9]+\\.[0-9]+\\.[0-9]+$' "$tmp/repo/VERSION" || { echo "Invalid plugin version" >&2; exit 1; }
+if [ -f "$dest/VERSION" ]; then
+    python3 -c 'import re,sys; p=lambda s: re.fullmatch(r"v?(\\d+)\\.(\\d+)\\.(\\d+)(?:-local)?", s); a=p(sys.argv[1]); b=p(sys.argv[2]); sys.exit(0 if a and b and tuple(map(int,b.groups())) >= tuple(map(int,a.groups())) else 1)' "$(cat "$dest/VERSION")" "$(cat "$tmp/repo/VERSION")" || { echo "Refusing to replace this interface with an older or unrecognised GitHub version." >&2; exit 1; }
+fi
 backup=$(mktemp -d "$backups/backup.XXXXXXXX")
 for f in "\${files[@]}"; do
     if [ -e "$dest/$f" ]; then cp -p -- "$dest/$f" "$backup/$f"; fi
@@ -618,17 +802,13 @@ printf 'Installed Cloud Sync %s; previous files saved to %s\\n' "$(cat "$dest/VE
         return out;
     }
 
-    /* Write jobs.json, every job's argument file and the cron file. Validates everything first. */
-    async function applyJobs(jobs, remotes) {
+    async function applyJobs(jobs, remotes, expected = undefined) {
+        if (expected === undefined) expected = await loadJobs();
         remotes = remotes || await loadRemotes();
-        const files = jobs.map(j => [j.id, jobArgs(j, remotes).join("\n") + "\n"]);
-        const cron = cronFile(jobs);
-        await writeFile(JOBS, JSON.stringify({ version: 1, jobs }, null, 2) + "\n", "0600");
-        for (const [id, text] of files) await writeFile(`${JOBDIR}/${id}.args`, text, "0600");
-        const existing = (await run(["ls", "-1", JOBDIR])).split("\n").filter(Boolean);
-        const stale = existing.filter(f => /^[a-z0-9-]+\.args$/.test(f) && !jobs.some(j => `${j.id}.args` === f));
-        if (stale.length) await run(["rm", "-f", "--", ...stale.map(f => `${JOBDIR}/${f}`)]);
-        await writeFile(CRON, cron, "0644");
+        const args = Object.fromEntries(jobs.map(j => [j.id, jobArgs(j, remotes)]));
+        await run([RUNNER, "--publish"], {
+            input: JSON.stringify({ expected, jobs, arguments: args, cron: cronFile(jobs) }),
+        });
     }
 
     async function resetBisync(id) {
@@ -664,6 +844,18 @@ for f in ${RUN}/*.pid; do
 done
 echo "@@HISTORY"
 tail -n 1500 ${LIB}/history.tsv 2>/dev/null
+printf '\\n@@FILES\\n'
+for d in ${LOGS}/*; do
+    [[ -d "$d" && ! -L "$d" ]] || continue
+    id=\${d##*/}
+    [[ $id =~ ^[a-z0-9][a-z0-9-]{0,63}$ ]] || continue
+    for f in "$d"/*.log; do
+        [[ -f "$f" && ! -L "$f" ]] || continue
+        name=\${f##*/}
+        [[ $name =~ ^[0-9]{8}-[0-9]{6}[.]log$ ]] || continue
+        printf '%s\\t%s\\n' "$id" "\${name%.log}"
+    done
+done
 exit 0`;
 
     function parseStats(s) {
@@ -674,7 +866,9 @@ exit 0`;
     async function loadStatus() {
         const out = await sh(STATUS_SCRIPT);
         const [, rest = ""] = out.split("@@RUNNING\n");
-        const [runPart = "", histPart = ""] = rest.split("@@HISTORY\n");
+        const [runPart = "", historyAndFiles = ""] = rest.split("@@HISTORY\n");
+        const [histPart = "", filePart = ""] = historyAndFiles.split("@@FILES\n");
+        const logFiles = new Set(filePart.split("\n").filter(Boolean));
         const running = {};
         for (const l of runPart.split("\n").filter(Boolean)) {
             const [id, pid, start, ts, trigger, stats] = l.split("\t");
@@ -682,7 +876,8 @@ exit 0`;
         }
         const history = histPart.split("\n").filter(Boolean).map(l => {
             const [id, start, end, status, rc, trigger, ts, stats] = l.split("\t");
-            return { id, start: +start, end: +end, status, rc, trigger, ts, stats: parseStats(stats) };
+            return { id, start: +start, end: +end, status, rc, trigger, ts, stats: parseStats(stats),
+                logAvailable: !!ts && logFiles.has(`${id}\t${ts}`) };
         }).filter(r => ID_RE.test(r.id)).reverse();
         return { running, history };
     }
@@ -690,6 +885,67 @@ exit 0`;
     async function readLog(id, ts, n = 1000) {
         if (!ID_RE.test(id) || !TS_RE.test(ts)) fail("Log name is not valid.");
         return run(["tail", "-n", String(n), "--", `${LOGS}/${id}/${ts}.log`]);
+    }
+
+    /* Delete only completed run log files, holding the same per-job lock as the runner. */
+    const CLEAR_LOGS_SCRIPT = String.raw`import fcntl,json,os,re,stat,sys
+target,logs,runs=sys.argv[1:]
+valid_id=re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
+valid_log=re.compile(r"^[0-9]{8}-[0-9]{6}\.log$")
+if target and not valid_id.fullmatch(target):
+    raise SystemExit("Invalid job ID")
+result={"removed":0,"busy":0,"errors":[]}
+flags=os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW
+try:
+    logfd=os.open(logs,flags)
+except FileNotFoundError:
+    print(json.dumps(result)); sys.exit(0)
+os.makedirs(runs,mode=0o750,exist_ok=True)
+runfd=os.open(runs,flags)
+try:
+    for job in ([target] if target else os.listdir(logfd)):
+        if not valid_id.fullmatch(job): continue
+        try:
+            jobfd=os.open(job,flags,dir_fd=logfd)
+        except FileNotFoundError:
+            continue
+        except OSError as e:
+            result["errors"].append(job+": "+str(e)); continue
+        lockfd=None
+        try:
+            lockfd=os.open(job+".lock",os.O_WRONLY|os.O_CREAT|os.O_NOFOLLOW,0o600,dir_fd=runfd)
+            if not stat.S_ISREG(os.fstat(lockfd).st_mode):
+                raise OSError("Lock is not a regular file")
+            try:
+                fcntl.flock(lockfd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            except BlockingIOError:
+                result["busy"]+=1; continue
+            for name in os.listdir(jobfd):
+                if not valid_log.fullmatch(name): continue
+                try:
+                    if stat.S_ISREG(os.stat(name,dir_fd=jobfd,follow_symlinks=False).st_mode):
+                        os.unlink(name,dir_fd=jobfd)
+                        result["removed"]+=1
+                except FileNotFoundError:
+                    continue
+                except OSError as e:
+                    result["errors"].append(job+"/"+name+": "+str(e))
+        except OSError as e:
+            result["errors"].append(job+": "+str(e))
+        finally:
+            if lockfd is not None: os.close(lockfd)
+            os.close(jobfd)
+finally:
+    os.close(runfd)
+    os.close(logfd)
+print(json.dumps(result))`;
+    async function clearLogFiles(id = "") {
+        if (id && !ID_RE.test(id)) fail("Job id is not valid.");
+        const out = await run(["python3", "-c", CLEAR_LOGS_SCRIPT, id, LOGS, RUN]);
+        const result = JSON.parse(out);
+        if (!Number.isInteger(result.removed) || !Number.isInteger(result.busy) || !Array.isArray(result.errors))
+            fail("Unexpected cleanup result.");
+        return result;
     }
 
     /* ---------- cron service ---------- */
@@ -704,6 +960,6 @@ exit 0`;
         loadRemotes, saveRemote, deleteRemote, listDirs, testRemote, mkdir, about,
         loadJobs, applyJobs, newId, jobArgs, commandLine, versionsBase, resetBisync, deleteJobData,
         cronOf, describe, nextCron, parseCron, spec,
-        runNow, stop, loadStatus, readLog,
+        runNow, stop, loadStatus, readLog, clearLogFiles,
     };
 })();

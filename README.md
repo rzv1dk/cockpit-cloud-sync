@@ -6,6 +6,14 @@
 
 rclone backup and sync jobs on a cron schedule. Laid out like QNAP's backup app, with the same colours, layout and dark mode as the Storage Console plugin.
 
+## Job logs and mount checks
+
+Job Logs shows runs with retained log files by default. Select **Include history without log files** to show the retained run summaries too. **Clear log files** clears completed logs for the selected job or all jobs after confirmation and retains those summaries and job settings.
+
+Runner 3 requires Python 3 and `findmnt`. Existing jobs remain readable. Save the jobs in Cockpit or run `sudo /usr/local/sbin/cloud-sync-run --migrate` after the new runner is installed to pin the local endpoints to their currently mounted filesystems. Verify the expected filesystems are mounted before migrating. Published job settings and arguments are saved together; the runner skips obsolete scheduled entries and rejects a changed local mount identity.
+
+Version `1.1.3-local` shows only retained log files in Job Logs by default. Turn on **Include history without log files** to see the retained run summaries after a log has been deleted or expired.
+
 ## Version 1.1.1
 
 Settings also offers separate start/stop and enable/disable-at-boot controls for the shared cron service. Stopping or disabling cron affects all cron jobs in the NAS container, not only Cloud Sync. Stopping cron does not stop running jobs; disabling cron does not stop it immediately.

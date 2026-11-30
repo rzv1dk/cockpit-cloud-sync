@@ -618,7 +618,7 @@ PAGES.jobs = () => {
 async function saveJobs(mutate) {
     const current = await CS.loadJobs();
     const next = mutate(current);
-    await CS.applyJobs(next, S.remotes || undefined);
+    await CS.applyJobs(next, S.remotes || undefined, current);
     return next;
 }
 
@@ -1062,36 +1062,52 @@ function remoteModal(name) {
 
 PAGES.logs = () => {
     const [banners, ready] = gate();
-    const head = pageHead("Job Logs", "Every run, with what it transferred. Click a run to read its log.");
+    const head = pageHead("Job Logs", "Browse retained log files and optionally show older run summaries.");
     if (!ready) return [head, banners];
     if (!S.status) return [head, banners, errBanner("status") || loading()];
     const f = S.logf;
     const jobName = id => S.jobs?.find(j => j.id === id)?.name || `${id} (deleted)`;
     const ids = [...new Set([...(S.jobs || []).map(j => j.id), ...S.status.history.map(r => r.id)])];
-    const rows = S.status.history.filter(r => (!f.job || r.id === f.job) && (!f.result || r.status === f.result));
+    const rows = S.status.history.filter(r => (f.showHistory || r.logAvailable) &&
+        (!f.job || r.id === f.job) && (!f.result || r.status === f.result));
     const running = Object.entries(S.status.running).filter(([id]) => !f.job || id === f.job);
     return [head, banners, errBanner("status"),
         h("div", { class: "panel" },
             h("div", { class: "toolbar" },
                 selectIn(f, "job", [["", "All jobs"], ...ids.map(id => [id, jobName(id)])], render),
                 selectIn(f, "result", [["", "Any result"], ["ok", "Succeeded"], ["failed", "Failed"], ["stopped", "Stopped"], ["skipped", "Skipped"]], render),
+                checkIn(f, "showHistory", "Include history without log files", render),
+                btn("Clear log files", () => {
+                    const id = f.job;
+                    const scope = id ? `the selected job (${jobName(id)})` : "all jobs, including deleted jobs";
+                    confirmModal("Clear completed log files",
+                        `Permanently delete completed run log files for ${scope}? Result filters do not limit this action. Running or busy jobs are skipped. Run-history summaries, job settings and transfer data are kept. A job starting at the exact same time may be skipped while its lock is held.`,
+                        "Clear log files", async () => {
+                            const result = await CS.clearLogFiles(id);
+                            await load("status");
+                            const summary = `Deleted ${result.removed} log file${result.removed === 1 ? "" : "s"}; ${result.busy} busy job${result.busy === 1 ? "" : "s"} skipped.`;
+                            if (result.errors.length) toast(`${summary} Some files could not be cleared: ${result.errors.slice(0, 3).join(" · ")}`, true);
+                            else toast(summary);
+                        });
+                }, { ic: "trash", disabled: S.admin !== true }),
                 h("span", { class: "spacer" }),
                 h("span", { class: "muted" }, `${rows.length} run${rows.length === 1 ? "" : "s"} · times are server time (${tzLabel()})`)),
+            h("div", { class: "panel-body help" }, "Only runs with retained log files are shown by default. Clearing log files keeps run-history summaries; select ‘Include history without log files’ to see them."),
             rows.length || running.length ? h("table", { class: "grid" },
                 h("thead", {}, h("tr", {}, h("th", {}, "Started"), h("th", {}, "Job"), h("th", {}, "Trigger"), h("th", {}, "Result"), h("th", {}, "Duration"), h("th", {}, "Transferred"), h("th", {}))),
                 h("tbody", {},
                     running.map(([id, r]) => h("tr", { class: "click", onclick: () => logModal({ id, ...r, status: "running" }) },
                         h("td", { class: "nowrap" }, fmtTime(r.start)), h("td", { class: "name" }, jobName(id)), h("td", {}, triggerLabel(r.trigger)),
                         h("td", { colspan: 3 }, progressView(r)), h("td", { class: "act" }, btn("View", null, { kind: "small" })))),
-                    rows.slice(0, 300).map(r => h("tr", { class: r.ts ? "click" : "", onclick: r.ts ? () => logModal(r) : null },
+                    rows.slice(0, 300).map(r => h("tr", { class: r.logAvailable ? "click" : "", onclick: r.logAvailable ? () => logModal(r) : null },
                         h("td", { class: "nowrap" }, fmtTime(r.start)),
                         h("td", { class: "name" }, jobName(r.id)),
                         h("td", {}, triggerLabel(r.trigger)),
                         h("td", {}, resultBadge(r)),
                         h("td", { class: "nowrap" }, r.status === "skipped" ? "—" : fmtDur(r.end - r.start)),
                         h("td", { class: "sub" }, r.stats ? statsText(r.stats) : "—", r.stats?.lastError ? h("div", { class: "errline", title: r.stats.lastError }, r.stats.lastError) : null),
-                        h("td", { class: "act" }, r.ts ? btn("View", null, { kind: "small" }) : null))))
-            ) : h("div", { class: "empty" }, "No runs yet.")),
+                        h("td", { class: "act" }, r.logAvailable ? btn("View", null, { kind: "small" }) : h("span", { class: "muted" }, "No log file")))))
+            ) : h("div", { class: "empty" }, f.showHistory ? "No runs match these filters." : "No retained log files match these filters.")),
     ];
 };
 const triggerLabel = t => ({ schedule: "Scheduled", manual: "Manual", dryrun: "Test run" }[t] || t);
@@ -1116,7 +1132,7 @@ function logModal(r) {
     const name = S.jobs?.find(j => j.id === r.id)?.name || r.id;
     let timer = null;
     async function fetch(redraw) {
-        try { st.text = await CS.readLog(r.id, r.ts, st.n); st.err = "" } catch (e) { st.err = e.message; st.text = st.text || "" }
+        try { st.text = await CS.readLog(r.id, r.ts, st.n); st.err = "" } catch (e) { st.err = `Log file unavailable; it may have been cleared or expired. ${e.message}`; st.text = st.text || "" }
         redraw();
         if (r.status === "running" && S.status?.running[r.id]?.ts === r.ts) timer = setTimeout(() => fetch(redraw), 3000);
     }
