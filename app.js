@@ -1192,9 +1192,13 @@ PAGES.settings = () => {
                     h("td", {}, e.rclone ? [okb(true, e.rclone), h("div", { class: "sub mono" }, e.rclonePath), h("div", { class: "sub" }, versionText(S.versions.rclone, S.versions.rcloneError, rcloneCmp))] : okb(false, "", "Not installed")),
                     h("td", { class: "act" }, h("div", { class: "row tight end" }, installButtons()))),
                 h("tr", {},
-                    h("td", {}, h("div", { class: "name" }, "Cloud Sync web interface"), h("div", { class: "sub" }, "Installed for the signed-in Cockpit user")),
+                    h("td", {}, h("div", { class: "name" }, "Cloud Sync web interface"), h("div", { class: "sub" },
+                        e.installType === "user" ? "Per-user installation" : e.installType === "manual"
+                            ? "System-wide or custom installation" : "Installation location could not be detected")),
                     h("td", {}, badge(`Version ${CS.PLUGIN_VERSION}`, "ok"), h("div", { class: "sub" }, versionText(S.versions.plugin, S.versions.pluginError, pluginCmp))),
-                    h("td", { class: "act" }, btn("Update from GitHub", updateWebInterface, { ic: "download" }))),
+                    h("td", { class: "act" }, e.installType === "user"
+                        ? btn("Update from GitHub", updateWebInterface, { ic: "download" })
+                        : h("a", { href: "https://github.com/rzv1dk/cockpit-cloud-sync/releases", target: "_blank", rel: "noopener noreferrer" }, "Manual updates"))),
                 h("tr", {},
                     h("td", {}, h("div", { class: "name" }, "Job runner"), h("div", { class: "sub mono" }, P.RUNNER)),
                     h("td", {}, e.runner ? okb(e.runner === e.runnerWanted, `Version ${e.runner}`, `Version ${e.runner} – update available`) : okb(false, "", "Not installed")),

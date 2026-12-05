@@ -29,7 +29,7 @@ const CS = (() => {
     const RUNNER = "/usr/local/sbin/cloud-sync-run";
     const CRON = "/etc/cron.d/cloud-sync";
     const RUNNER_VERSION = 3;
-    const PLUGIN_VERSION = "1.1.4";
+    const PLUGIN_VERSION = "1.1.5";
 
     /* ---------- process helpers ---------- */
 
@@ -109,6 +109,17 @@ const CS = (() => {
 
     /* ---------- environment & setup ---------- */
 
+    const PLUGIN_LOCATION = `active=$(LC_ALL=C cockpit-bridge --packages | sed -nE 's/^cloud-sync[[:space:]]{2,}.*[[:space:]]{2,}(\\/.*)$/\\1/p') || exit 1
+data_home="\${XDG_DATA_HOME:-$HOME/.local/share}"
+[[ "$data_home" == /* ]] || data_home="$HOME/.local/share"
+dest="$data_home/cockpit/cloud-sync"
+`;
+    const installation = () => sh(PLUGIN_LOCATION + `
+if [[ -z "$active" ]]; then echo unknown
+elif [[ "$active" == "$dest" && $EUID != 0 ]]; then echo user
+else echo manual
+fi`, [], { admin: false }).then(out => out.trim(), () => "unknown");
+
     const ENV_SCRIPT = `
 p=$(command -v rclone || true)
 echo "rclonePath=$p"
@@ -125,10 +136,11 @@ echo "host=$(hostname)"
 exit 0`;
 
     async function loadEnv(admin) {
-        const out = await sh(ENV_SCRIPT, [], { admin });
+        const [out, installType] = await Promise.all([sh(ENV_SCRIPT, [], { admin }), installation()]);
         const e = Object.fromEntries(out.split("\n").filter(l => l.includes("=")).map(l => [l.slice(0, l.indexOf("=")), l.slice(l.indexOf("=") + 1)]));
         const m = /^([+-])(\d\d)(\d\d)$/.exec(e.tz || "");
         return {
+            installType,
             rclone: e.rclone ? e.rclone.replace(/^rclone\s+/, "") : "",
             rclonePath: e.rclonePath || "",
             runner: e.runner ? Number(e.runner) : 0,
@@ -476,8 +488,9 @@ install -m 0755 "x/rclone-$v-linux-$a/rclone" /usr/local/bin/rclone
         return 0;
     }
     const UPDATE_PLUGIN_SCRIPT = `set -euo pipefail
-dest="$HOME/.local/share/cockpit/cloud-sync"
-backups="$HOME/.local/share/cockpit/cloud-sync-backups"
+${PLUGIN_LOCATION}
+[[ "$active" == "$dest" && $EUID != 0 ]] || { echo "Update the active installation using its original installation method." >&2; exit 1; }
+backups="$data_home/cockpit/cloud-sync-backups"
 test -d "$dest" && test ! -L "$dest" || { echo "Cloud Sync user installation not found" >&2; exit 1; }
 mkdir -p "$backups"
 exec 9>"$backups/update.lock"

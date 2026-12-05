@@ -78,6 +78,8 @@ Files:
 
 ## To start
 
+On Debian or Ubuntu, install the runtime dependencies (Cockpit, rclone, Python 3, util-linux and cron). Settings offers the in-app GitHub updater for the active per-user install, including `XDG_DATA_HOME`. For a system-wide or custom install, use the original installation method and the releases link in Settings.
+
 1. Open Cloud Sync and turn on administrative access.
 2. Click **Set up now**. This creates `/etc/cloud-sync`, the runner and the cron file.
 3. Install rclone. There are two buttons:
