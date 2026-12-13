@@ -158,7 +158,7 @@ const S = {
     sel: { jobs: new Set() }, q: { jobs: "", remotes: "" },
     logf: { job: "", result: "" },
     tests: {}, // remote -> { state: "pending"|"ok"|"bad", msg }
-    versions: { rclone: null, plugin: null, rcloneError: "", pluginError: "" },
+    versions: { rclone: null, rcloneError: "" },
     busy: {},
 };
 
@@ -335,7 +335,7 @@ const TYPES = {
     },
     smb: {
         label: "SMB / Windows share", short: "SMB", color: "c-teal", fields: [
-            { k: "host", l: "Host", req: true, ph: "nas2.local" },
+            { k: "host", l: "Host", req: true, ph: "backup.example.com" },
             { k: "user", l: "Username" },
             { k: "pass", l: "Password", kind: "secret" },
             { k: "domain", l: "Domain", ph: "WORKGROUP" },
@@ -488,20 +488,9 @@ async function refreshVersions() {
     S.busy.versions = true; render();
     try {
         await load("env");
-        const results = await Promise.allSettled([CS.latestRclone(), CS.latestPlugin()]);
-        for (const [i, key] of ["rclone", "plugin"].entries()) {
-            S.versions[key] = results[i].status === "fulfilled" ? results[i].value : null;
-            S.versions[`${key}Error`] = results[i].status === "rejected" ? results[i].reason.message : "";
-        }
+        try { S.versions.rclone = await CS.latestRclone(); S.versions.rcloneError = "" }
+        catch (e) { S.versions.rclone = null; S.versions.rcloneError = e.message }
     } finally { delete S.busy.versions; render() }
-}
-function updateWebInterface() {
-    const version = S.versions.plugin;
-    if (!version) { toast("Select Refresh versions first to find the latest release.", true); return }
-    confirmModal("Update Cloud Sync", `Download and install release ${version} from github.com/${CS.REPO}? The download is checked against the release's published SHA-256 checksum, which comes from the same repository and is not an independent signature. This code can request administrator access. Existing plugin files will be backed up; jobs and credentials are not changed.`, "Update from GitHub", async () => {
-        await CS.updatePlugin(version);
-        window.location.reload();
-    });
 }
 
 /* ---------------- pages ---------------- */
@@ -1181,7 +1170,6 @@ PAGES.settings = () => {
     const P = CS.PATHS;
     const okb = (ok, yes, no) => ok ? badge(yes, "ok") : badge(no, "bad");
     const rcloneCmp = CS.compareVersions(e.rclone, S.versions.rclone);
-    const pluginCmp = CS.compareVersions(CS.PLUGIN_VERSION, S.versions.plugin);
     const versionText = (v, err, cmp) => err ? `Update check failed: ${err}` : !v ? "Not checked yet" :
         cmp === null ? `Latest: ${v} (installed version could not be compared)` :
         cmp < 0 ? `Update available: ${v}` : cmp === 0 ? `Up to date (${v})` : `Installed version is newer than ${v}`;
@@ -1195,13 +1183,9 @@ PAGES.settings = () => {
                     h("td", {}, e.rclone ? [okb(true, e.rclone), h("div", { class: "sub mono" }, e.rclonePath), h("div", { class: "sub" }, versionText(S.versions.rclone, S.versions.rcloneError, rcloneCmp))] : okb(false, "", "Not installed")),
                     h("td", { class: "act" }, h("div", { class: "row tight end" }, installButtons()))),
                 h("tr", {},
-                    h("td", {}, h("div", { class: "name" }, "Cloud Sync web interface"), h("div", { class: "sub" },
-                        e.installType === "user" ? "Per-user installation" : e.installType === "manual"
-                            ? "System-wide or custom installation" : "Installation location could not be detected")),
-                    h("td", {}, badge(`Version ${CS.PLUGIN_VERSION}`, "ok"), h("div", { class: "sub" }, versionText(S.versions.plugin, S.versions.pluginError, pluginCmp))),
-                    h("td", { class: "act" }, e.installType === "user"
-                        ? btn("Update from GitHub", updateWebInterface, { ic: "download" })
-                        : h("a", { href: `https://github.com/${CS.REPO}/releases`, target: "_blank", rel: "noopener noreferrer" }, "Manual updates"))),
+                    h("td", {}, h("div", { class: "name" }, "Cloud Sync web interface"), h("div", { class: "sub" }, "Installed, updated and removed with the other plugins")),
+                    h("td", {}, badge(`Version ${CS.PLUGIN_VERSION}`, "ok")),
+                    h("td", { class: "act" }, h("a", { href: "/cockpit-settings/plugins", onclick: e => { e.preventDefault(); cockpit.jump("/cockpit-settings/plugins") } }, "Settings → Plugins"))),
                 h("tr", {},
                     h("td", {}, h("div", { class: "name" }, "Job runner"), h("div", { class: "sub mono" }, P.RUNNER)),
                     h("td", {}, e.runner ? okb(e.runner === e.runnerWanted, `Version ${e.runner}`, `Version ${e.runner} – update available`) : okb(false, "", "Not installed")),

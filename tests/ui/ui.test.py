@@ -29,7 +29,7 @@ FIXTURES = r"""
     ];
     const stats = { bytes: 1048576, totalBytes: 4194304, transfers: 3, totalTransfers: 9, speed: 524288, errors: 0, eta: 6 };
     Object.assign(CS, {
-        loadEnv: async () => ({ installType: "user", rclone: "v1.68.2", rclonePath: "/usr/bin/rclone", runner: 4, runnerWanted: 4,
+        loadEnv: async () => ({ rclone: "v1.68.2", rclonePath: "/usr/bin/rclone", runner: 4, runnerWanted: 4,
             setup: true, schedulePaused: false, cron: "active", cronEnabled: "enabled", tzOffset: 0, tzName: "UTC",
             clockSkew: 0, host: "nas" }),
         loadRemotes: async () => ({ b2: { type: "b2", account: "0123" }, nas: { type: "sftp", host: "192.0.2.5", user: "backup" } }),
@@ -46,7 +46,6 @@ FIXTURES = r"""
             ] }),
         readLog: async () => '{"level":"info","msg":"Copied (new)","object":"a.jpg"}\n{"level":"error","msg":"failed to copy b.jpg"}\n',
         latestRclone: async () => "1.69.0",
-        latestPlugin: async () => CS.PLUGIN_VERSION,
         listDirs: async () => ["archive", "photos"],
         testRemote: async () => ["archive", "photos"],
         about: async () => ({ total: 1e12, used: 4e11, free: 6e11 }),

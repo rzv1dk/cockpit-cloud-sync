@@ -2,7 +2,7 @@
 
 rclone backup and sync jobs on a cron schedule, managed from [Cockpit](https://cockpit-project.org/). The layout follows familiar NAS backup apps, with the same colours, layout and dark mode as the Storage Console plugin.
 
-> **Testing status:** automated tests cover the GitHub updater (checksum, archive layout, downgrade and tag checks), the job runner run end to end against a stand-in rclone (copy, dry run, failures, log pruning, two-way sync, paused schedules, overlap, pinned filesystems and unmounted fstab entries), and every page opened in headless Chrome with sample data. It has not yet been used against real cloud storage in a real Cockpit session.
+> **Testing status:** automated tests cover the job runner run end to end against a stand-in rclone (copy, dry run, failures, log pruning, two-way sync, paused schedules, overlap, pinned filesystems and unmounted fstab entries), and every page opened in headless Chrome with sample data. It has not yet been used against real cloud storage in a real Cockpit session.
 
 ## Pages
 
@@ -45,11 +45,15 @@ rclone backup and sync jobs on a cron schedule, managed from [Cockpit](https://c
 
 To install or update all five plugins at once (Media Manager, Storage Console, Cloud Sync, Settings and Tailscale), see [Install or update everything](https://github.com/rzv1dk/cockpit-settings#install-or-update-everything). To install only this one:
 
-For a first install, as the account you sign in to Cockpit with:
+```sh
+curl -fsSL https://github.com/rzv1dk/cockpit-cloud-sync/releases/latest/download/install.sh | sh
+```
+
+It runs the shared installer for the account you sign in to Cockpit with (add `-s -- --user NAME` to choose another, or `--remove` to uninstall). To install by hand instead:
 
 1. Download `cockpit-cloud-sync-vX.Y.Z.tar.gz` and `SHA256SUMS` from the [latest release](https://github.com/rzv1dk/cockpit-cloud-sync/releases/latest) and check the archive with `sha256sum -c --ignore-missing SHA256SUMS`.
 2. Extract it into your Cockpit user directory: `mkdir -p ~/.local/share/cockpit && tar -C ~/.local/share/cockpit -xzf cockpit-cloud-sync-vX.Y.Z.tar.gz && mv ~/.local/share/cockpit/cockpit-cloud-sync ~/.local/share/cockpit/cloud-sync`.
-3. Reload Cockpit. **Cloud Sync** appears in the menu. Later updates can be installed from Settings (see [Updates](#updates)).
+3. Reload Cockpit. **Cloud Sync** appears in the menu.
 
 ## First run
 
@@ -72,7 +76,7 @@ Keep the password, and the optional second password, somewhere safe. Also keep a
 
 ## Updates
 
-**Settings → Components** checks the latest rclone version and the latest published Cloud Sync release. **Update from GitHub** downloads that release's `cockpit-cloud-sync-vX.Y.Z.tar.gz` as the signed-in Cockpit user, checks it against the release's `SHA256SUMS`, accepts only the expected plugin files, refuses older versions, backs up the current files under `~/.local/share/cockpit/cloud-sync-backups/` and reloads the page. It does not modify jobs or credentials. The checksum comes from the same repository, so it is not an independent signature: only update if you trust the repository owner, because the plugin can request administrative access. The in-app updater works for the active per-user installation, including a custom `XDG_DATA_HOME`; for a system-wide or custom install, use the original installation method. Python 3, curl, flock and tar are required.
+Cloud Sync is installed, updated and removed in **Settings → Plugins**, with the other plugins. Jobs and credentials are never changed by an update. **Settings → Components** here checks the latest rclone version.
 
 The rclone.org update button is shown when an update check finds a newer rclone (or when rclone is not installed).
 
@@ -94,15 +98,16 @@ The job runner (version 4) requires Python 3 and `findmnt`. It refuses a local p
 |---|---|
 | `manifest.json` | Cockpit menu entry |
 | `index.html` | Page shell |
-| `sync.js` | Background part: rclone config, the job runner script, cron, status, updates |
+| `sync.js` | Background part: rclone config, the job runner script, cron and status |
 | `app.js` | The interface |
 | `app.css` | Styles (shared with Storage Console, with additions) |
 | `cloud-sync-run` | The job runner, installed as `/usr/local/sbin/cloud-sync-run` |
+| `install.sh` | Installs, updates or removes Cloud Sync with the shared installer |
 | `tests/` | `node tests/cloud-sync.test.js`, `python3 tests/runner.test.py`, and `python3 tests/ui/ui.test.py` (needs `pip install playwright` and Google Chrome) |
 
 ## Releases
 
-Pushing a tag such as `v1.3.0` runs `.github/workflows/release.yml`. It checks syntax and that `VERSION`, `sync.js` and the tag agree, runs the tests, builds `cockpit-cloud-sync-vX.Y.Z.tar.gz` with `SHA256SUMS`, and publishes them as a GitHub release. Pull requests run the same checks.
+Pushing a tag such as `v1.3.0` runs `.github/workflows/release.yml`. It checks syntax and that `VERSION`, `sync.js` and the tag agree, runs the tests, builds `cockpit-cloud-sync-vX.Y.Z.tar.gz`, `install.sh` and `SHA256SUMS`, and publishes them as a GitHub release. Every push to `main` and every pull request runs the same checks.
 
 ## Verifying a release
 

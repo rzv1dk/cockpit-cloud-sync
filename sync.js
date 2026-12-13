@@ -29,7 +29,7 @@ const CS = (() => {
     const RUNNER = "/usr/local/sbin/cloud-sync-run";
     const CRON = "/etc/cron.d/cloud-sync";
     const RUNNER_VERSION = 4;
-    const PLUGIN_VERSION = "1.3.1";
+    const PLUGIN_VERSION = "1.3.2";
     const REPO = "rzv1dk/cockpit-cloud-sync";
 
     /* ---------- process helpers ---------- */
@@ -110,16 +110,6 @@ const CS = (() => {
 
     /* ---------- environment & setup ---------- */
 
-    const PLUGIN_LOCATION = `active=$(LC_ALL=C cockpit-bridge --packages | sed -nE 's/^cloud-sync[[:space:]]{2,}.*[[:space:]]{2,}(\\/.*)$/\\1/p') || exit 1
-data_home="\${XDG_DATA_HOME:-$HOME/.local/share}"
-[[ "$data_home" == /* ]] || data_home="$HOME/.local/share"
-dest="$data_home/cockpit/cloud-sync"
-`;
-    const installation = () => sh(PLUGIN_LOCATION + `
-if [[ -z "$active" ]]; then echo unknown
-elif [[ "$active" == "$dest" && $EUID != 0 ]]; then echo user
-else echo manual
-fi`, [], { admin: false }).then(out => out.trim(), () => "unknown");
 
     const ENV_SCRIPT = `
 p=$(command -v rclone || true)
@@ -137,11 +127,10 @@ echo "host=$(hostname)"
 exit 0`;
 
     async function loadEnv(admin) {
-        const [out, installType] = await Promise.all([sh(ENV_SCRIPT, [], { admin }), installation()]);
+        const out = await sh(ENV_SCRIPT, [], { admin });
         const e = Object.fromEntries(out.split("\n").filter(l => l.includes("=")).map(l => [l.slice(0, l.indexOf("=")), l.slice(l.indexOf("=") + 1)]));
         const m = /^([+-])(\d\d)(\d\d)$/.exec(e.tz || "");
         return {
-            installType,
             rclone: e.rclone ? e.rclone.replace(/^rclone\s+/, "") : "",
             rclonePath: e.rclonePath || "",
             runner: e.runner ? Number(e.runner) : 0,
@@ -222,12 +211,6 @@ install -m 0755 "x/rclone-$v-linux-$a/rclone" /usr/local/bin/rclone
         if (!m) fail("Could not read the latest rclone version.");
         return m[1];
     }
-    async function latestPlugin() {
-        const out = await sh(LATEST_RELEASE_SCRIPT, [REPO], { admin: false });
-        const v = out.trim();
-        if (!/^\d+\.\d+\.\d+$/.test(v)) fail("Could not read the latest Cloud Sync release.");
-        return v;
-    }
     function compareVersions(a, b) {
         const parse = v => /^v?(\d+)\.(\d+)\.(\d+)(?:-local)?$/.exec(v || "");
         const x = parse(a), y = parse(b);
@@ -237,71 +220,6 @@ install -m 0755 "x/rclone-$v-linux-$a/rclone" /usr/local/bin/rclone
         }
         return 0;
     }
-    /* Reads the newest published GitHub release ($1 = owner/repo) and prints its version. */
-    const LATEST_RELEASE_SCRIPT = `set -euo pipefail
-curl -fsSL --connect-timeout 10 --max-time 20 --proto '=https' -H 'Accept: application/vnd.github+json' \\
-    "https://api.github.com/repos/$1/releases/latest" |
-python3 -I -c 'import json, re, sys
-tag = json.load(sys.stdin).get("tag_name", "")
-sys.exit("Unexpected release tag") if not re.fullmatch(r"v[0-9]+[.][0-9]+[.][0-9]+", tag) else print(tag[1:])'`;
-
-    /* Installs a published release ($1 = owner/repo, $2 = vX.Y.Z) into the active per-user
-       installation. The archive must match the release's SHA256SUMS and contain exactly the
-       plugin files; the previous files are backed up first. Jobs and credentials are untouched. */
-    const UPDATE_PLUGIN_SCRIPT = `set -euo pipefail
-repo=$1 tag=$2
-[[ "$repo" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || { echo "Invalid repository" >&2; exit 1; }
-[[ "$tag" =~ ^v[0-9]+\\.[0-9]+\\.[0-9]+$ ]] || { echo "Invalid release tag" >&2; exit 1; }
-${PLUGIN_LOCATION}
-[[ "$active" == "$dest" && $EUID != 0 ]] || { echo "Update the active installation using its original installation method." >&2; exit 1; }
-backups="$data_home/cockpit/cloud-sync-backups"
-test -d "$dest" && test ! -L "$dest" || { echo "Cloud Sync user installation not found" >&2; exit 1; }
-mkdir -p "$backups"
-exec 9>"$backups/update.lock"
-flock -n 9 || { echo "A Cloud Sync update is already running" >&2; exit 1; }
-tmp=$(mktemp -d "$backups/.download.XXXXXXXX")
-trap 'rm -rf -- "$tmp"' EXIT
-asset="cockpit-cloud-sync-$tag.tar.gz"
-base="https://github.com/$repo/releases/download/$tag"
-curl -fsSL --connect-timeout 10 --max-time 90 --max-filesize 10485760 --proto '=https' -o "$tmp/$asset" "$base/$asset"
-curl -fsSL --connect-timeout 10 --max-time 30 --max-filesize 65536 --proto '=https' -o "$tmp/SHA256SUMS" "$base/SHA256SUMS"
-(cd "$tmp" && grep -E "^[0-9a-f]{64}  $asset$" SHA256SUMS > expected && [ "$(wc -l < expected)" = 1 ] && sha256sum -c --quiet expected) ||
-    { echo "Checksum mismatch – download rejected" >&2; exit 1; }
-files=(app.js sync.js app.css index.html manifest.json README.md VERSION LICENSE cloud-sync-run)
-mkdir "$tmp/new"
-python3 -I - "$tmp/$asset" "$tmp/new" "\${files[@]}" <<'PY'
-import sys, tarfile
-from pathlib import Path
-archive, out, names = sys.argv[1], Path(sys.argv[2]), set(sys.argv[3:])
-seen = set()
-with tarfile.open(archive, "r:gz") as tar:
-    for member in tar:
-        if member.name.rstrip("/") == "cockpit-cloud-sync" and member.isdir():
-            continue
-        name = member.name.removeprefix("cockpit-cloud-sync/")
-        if (not member.name.startswith("cockpit-cloud-sync/") or name not in names or name in seen
-                or not member.isfile() or member.size > 4 * 1024 * 1024):
-            sys.exit(f"Unexpected release archive entry: {member.name}")
-        (out / name).write_bytes(tar.extractfile(member).read())
-        seen.add(name)
-if seen != names:
-    sys.exit("The release archive is incomplete.")
-PY
-[ "$(cat "$tmp/new/VERSION")" = "\${tag#v}" ] || { echo "The release version does not match its tag" >&2; exit 1; }
-if [ -f "$dest/VERSION" ]; then
-    python3 -I -c 'import re,sys; p=lambda s: re.fullmatch(r"v?(\\d+)\\.(\\d+)\\.(\\d+)(?:-local)?", s); a=p(sys.argv[1]); b=p(sys.argv[2]); sys.exit(0 if a and b and tuple(map(int,b.groups())) >= tuple(map(int,a.groups())) else 1)' "$(cat "$dest/VERSION")" "$(cat "$tmp/new/VERSION")" || { echo "Refusing to replace this interface with an older or unrecognised release." >&2; exit 1; }
-fi
-backup=$(mktemp -d "$backups/backup.XXXXXXXX")
-for f in "\${files[@]}"; do
-    if [ -e "$dest/$f" ]; then cp -p -- "$dest/$f" "$backup/$f"; fi
-    install -m 0644 -- "$tmp/new/$f" "$tmp/$f"
-done
-for f in "\${files[@]}"; do mv -f -- "$tmp/$f" "$dest/$f"; done
-printf 'Installed Cloud Sync %s; previous files saved to %s\\n' "$(cat "$dest/VERSION")" "$backup"`;
-    const updatePlugin = version => {
-        if (!/^\d+\.\d+\.\d+$/.test(version || "")) fail("Check for updates before installing one.");
-        return sh(UPDATE_PLUGIN_SCRIPT, [REPO, `v${version}`], { admin: false });
-    };
 
     /* ---------- remotes (rclone.conf) ---------- */
 
@@ -757,7 +675,7 @@ print(json.dumps(result))`;
         PATHS: { ETC, CONF, JOBS, JOBDIR, LIB, LOGS, RUN, RUNNER, CRON },
         DOW, METHODS,
         loadEnv, setup, installRunner, setSchedulePaused, installApt, installLatest, cronService,
-        PLUGIN_VERSION, REPO, latestRclone, latestPlugin, compareVersions, updatePlugin,
+        PLUGIN_VERSION, REPO, latestRclone, compareVersions,
         loadRemotes, saveRemote, deleteRemote, listDirs, testRemote, mkdir, about,
         loadJobs, applyJobs, newId, jobArgs, commandLine, versionsBase, resetBisync, deleteJobData,
         cronOf, describe, nextCron, parseCron, spec,
