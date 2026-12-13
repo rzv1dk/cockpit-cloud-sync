@@ -348,3 +348,5 @@ pre.cmd {
 code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; background: var(--panel-2); padding: 1px 4px; border-radius: 3px; }
 .banner code { background: rgba(127,127,127,.12); }
 @media (max-width: 760px) { .swapline { padding-left: 0; } }
+
+.topbar .brand .sub { font-weight: 400; opacity: .8; font-size: 13px; }

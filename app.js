@@ -414,7 +414,8 @@ function render() {
 
     document.getElementById("app").replaceChildren(
         h("header", { class: "topbar" },
-            h("div", { class: "brand" }, h("span", { class: "logo" }, icon("logo")), "Cloud Sync"),
+            h("div", { class: "brand", title: `Cloud Sync ${CS.PLUGIN_VERSION}` }, h("span", { class: "logo" }, icon("logo")), "Cloud Sync",
+                h("span", { class: "sub" }, `v${CS.PLUGIN_VERSION}`)),
             h("span", { class: "spacer" }),
             running ? h("span", { class: "chip" }, h("span", { class: "spin" }), `${running} running`) : null,
             adminChip,

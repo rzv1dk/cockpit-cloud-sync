@@ -43,7 +43,7 @@ rclone backup and sync jobs on a cron schedule, managed from [Cockpit](https://c
 
 ## Install
 
-To install or update all four plugins at once (Media Manager, Storage Console, Cloud Sync and System), see [Install or update everything](https://github.com/rzv1dk/cockpit-system#install-or-update-everything). To install only this one:
+To install or update all five plugins at once (Media Manager, Storage Console, Cloud Sync, Settings and Tailscale), see [Install or update everything](https://github.com/rzv1dk/cockpit-settings#install-or-update-everything). To install only this one:
 
 For a first install, as the account you sign in to Cockpit with:
 
