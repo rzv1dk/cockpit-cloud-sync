@@ -3,6 +3,7 @@
 app.js and sync.js. Only the functions that talk to the server are replaced with
 sample data, and any script error fails the test. Needs: pip install playwright,
 and Google Chrome (preinstalled on GitHub's Ubuntu runners)."""
+import os
 import functools
 import http.server
 import tempfile
@@ -10,6 +11,27 @@ import threading
 from pathlib import Path
 
 from playwright.sync_api import sync_playwright
+
+PREFIX = "cloud"
+
+def shots(page, name, ready="h1"):
+    """With UI_SHOTS set to a folder: screenshots at two widths, light and dark, for reviewing layout."""
+    folder = os.environ.get("UI_SHOTS")
+    if not folder:
+        return
+    for scheme in ("light", "dark"):
+        page.emulate_media(color_scheme=scheme)
+        page.reload()
+        page.wait_for_selector(ready, timeout=10000)
+        page.wait_for_timeout(600)
+        for width in (1280, 1700):
+            page.set_viewport_size({"width": width, "height": 900})
+            tall = page.evaluate("Math.max(900, ...[...document.querySelectorAll('*')].map(e => e.scrollHeight))")
+            page.set_viewport_size({"width": width, "height": min(int(tall) + 40, 6000)})
+            page.wait_for_timeout(200)
+            page.screenshot(path=f"{folder}/{PREFIX}-{name}-{scheme}-{width}.png", full_page=True)
+    page.emulate_media(color_scheme="light")
+    page.set_viewport_size({"width": 1280, "height": 900})
 
 repo = Path(__file__).resolve().parents[2]
 FIXTURES = r"""
@@ -80,6 +102,7 @@ with tempfile.TemporaryDirectory() as folder:
             open_page(name)
             page.wait_for_selector(f"h1:has-text('{heading}')", timeout=10000)
             page.wait_for_timeout(300)
+            shots(page, name)
         # The busiest views: the job editor, a log, and adding a remote.
         open_page("jobs")
         page.get_by_role("button", name="Create job").first.click()
