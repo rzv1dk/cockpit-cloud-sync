@@ -102,7 +102,7 @@ The job runner (version 4) requires Python 3 and `findmnt`. It refuses a local p
 
 ## Releases
 
-Pushing a tag such as `v1.2.1` runs `.github/workflows/release.yml`. It checks syntax and that `VERSION`, `sync.js` and the tag agree, runs the tests, builds `cockpit-cloud-sync-vX.Y.Z.tar.gz` with `SHA256SUMS`, and publishes them as a GitHub release. Pull requests run the same checks.
+Pushing a tag such as `v1.3.0` runs `.github/workflows/release.yml`. It checks syntax and that `VERSION`, `sync.js` and the tag agree, runs the tests, builds `cockpit-cloud-sync-vX.Y.Z.tar.gz` with `SHA256SUMS`, and publishes them as a GitHub release. Pull requests run the same checks.
 
 ## Verifying a release
 
