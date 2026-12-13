@@ -495,8 +495,10 @@ async function refreshVersions() {
     } finally { delete S.busy.versions; render() }
 }
 function updateWebInterface() {
-    confirmModal("Update Cloud Sync", "Download and install the latest main branch from github.com/rzv1dk/cockpit-cloud-sync? This code can request administrator access. Existing plugin files will be backed up; jobs and credentials are not changed.", "Update from GitHub", async () => {
-        await CS.updatePlugin();
+    const version = S.versions.plugin;
+    if (!version) { toast("Select Refresh versions first to find the latest release.", true); return }
+    confirmModal("Update Cloud Sync", `Download and install release ${version} from github.com/${CS.REPO}? The download is checked against the release's published SHA-256 checksum, which comes from the same repository and is not an independent signature. This code can request administrator access. Existing plugin files will be backed up; jobs and credentials are not changed.`, "Update from GitHub", async () => {
+        await CS.updatePlugin(version);
         window.location.reload();
     });
 }
@@ -1198,7 +1200,7 @@ PAGES.settings = () => {
                     h("td", {}, badge(`Version ${CS.PLUGIN_VERSION}`, "ok"), h("div", { class: "sub" }, versionText(S.versions.plugin, S.versions.pluginError, pluginCmp))),
                     h("td", { class: "act" }, e.installType === "user"
                         ? btn("Update from GitHub", updateWebInterface, { ic: "download" })
-                        : h("a", { href: "https://github.com/rzv1dk/cockpit-cloud-sync/releases", target: "_blank", rel: "noopener noreferrer" }, "Manual updates"))),
+                        : h("a", { href: `https://github.com/${CS.REPO}/releases`, target: "_blank", rel: "noopener noreferrer" }, "Manual updates"))),
                 h("tr", {},
                     h("td", {}, h("div", { class: "name" }, "Job runner"), h("div", { class: "sub mono" }, P.RUNNER)),
                     h("td", {}, e.runner ? okb(e.runner === e.runnerWanted, `Version ${e.runner}`, `Version ${e.runner} – update available`) : okb(false, "", "Not installed")),

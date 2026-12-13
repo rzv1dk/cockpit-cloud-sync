@@ -29,7 +29,8 @@ const CS = (() => {
     const RUNNER = "/usr/local/sbin/cloud-sync-run";
     const CRON = "/etc/cron.d/cloud-sync";
     const RUNNER_VERSION = 3;
-    const PLUGIN_VERSION = "1.1.5";
+    const PLUGIN_VERSION = "1.2.0";
+    const REPO = "rzv1dk/cockpit-cloud-sync";
 
     /* ---------- process helpers ---------- */
 
@@ -473,9 +474,9 @@ install -m 0755 "x/rclone-$v-linux-$a/rclone" /usr/local/bin/rclone
         return m[1];
     }
     async function latestPlugin() {
-        const out = await sh("curl -fsSL --connect-timeout 10 --max-time 20 --proto '=https' https://raw.githubusercontent.com/rzv1dk/cockpit-cloud-sync/main/VERSION", [], { admin: false });
+        const out = await sh(LATEST_RELEASE_SCRIPT, [REPO], { admin: false });
         const v = out.trim();
-        if (!/^\d+\.\d+\.\d+$/.test(v)) fail("Could not read the latest Cloud Sync version.");
+        if (!/^\d+\.\d+\.\d+$/.test(v)) fail("Could not read the latest Cloud Sync release.");
         return v;
     }
     function compareVersions(a, b) {
@@ -487,7 +488,21 @@ install -m 0755 "x/rclone-$v-linux-$a/rclone" /usr/local/bin/rclone
         }
         return 0;
     }
+    /* Reads the newest published GitHub release ($1 = owner/repo) and prints its version. */
+    const LATEST_RELEASE_SCRIPT = `set -euo pipefail
+curl -fsSL --connect-timeout 10 --max-time 20 --proto '=https' -H 'Accept: application/vnd.github+json' \\
+    "https://api.github.com/repos/$1/releases/latest" |
+python3 -I -c 'import json, re, sys
+tag = json.load(sys.stdin).get("tag_name", "")
+sys.exit("Unexpected release tag") if not re.fullmatch(r"v[0-9]+[.][0-9]+[.][0-9]+", tag) else print(tag[1:])'`;
+
+    /* Installs a published release ($1 = owner/repo, $2 = vX.Y.Z) into the active per-user
+       installation. The archive must match the release's SHA256SUMS and contain exactly the
+       plugin files; the previous files are backed up first. Jobs and credentials are untouched. */
     const UPDATE_PLUGIN_SCRIPT = `set -euo pipefail
+repo=$1 tag=$2
+[[ "$repo" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || { echo "Invalid repository" >&2; exit 1; }
+[[ "$tag" =~ ^v[0-9]+\\.[0-9]+\\.[0-9]+$ ]] || { echo "Invalid release tag" >&2; exit 1; }
 ${PLUGIN_LOCATION}
 [[ "$active" == "$dest" && $EUID != 0 ]] || { echo "Update the active installation using its original installation method." >&2; exit 1; }
 backups="$data_home/cockpit/cloud-sync-backups"
@@ -497,23 +512,47 @@ exec 9>"$backups/update.lock"
 flock -n 9 || { echo "A Cloud Sync update is already running" >&2; exit 1; }
 tmp=$(mktemp -d "$backups/.download.XXXXXXXX")
 trap 'rm -rf -- "$tmp"' EXIT
-timeout 90 git -c credential.helper= clone --quiet --depth 1 --single-branch --branch main https://github.com/rzv1dk/cockpit-cloud-sync.git "$tmp/repo"
-files=(app.js sync.js app.css index.html manifest.json README.md VERSION)
-for f in "\${files[@]}"; do
-    test -f "$tmp/repo/$f" && test ! -L "$tmp/repo/$f" || { echo "Missing or invalid update file: $f" >&2; exit 1; }
-done
-grep -Eq '^[0-9]+\\.[0-9]+\\.[0-9]+$' "$tmp/repo/VERSION" || { echo "Invalid plugin version" >&2; exit 1; }
+asset="cockpit-cloud-sync-$tag.tar.gz"
+base="https://github.com/$repo/releases/download/$tag"
+curl -fsSL --connect-timeout 10 --max-time 90 --max-filesize 10485760 --proto '=https' -o "$tmp/$asset" "$base/$asset"
+curl -fsSL --connect-timeout 10 --max-time 30 --max-filesize 65536 --proto '=https' -o "$tmp/SHA256SUMS" "$base/SHA256SUMS"
+(cd "$tmp" && grep -E "^[0-9a-f]{64}  $asset$" SHA256SUMS > expected && [ "$(wc -l < expected)" = 1 ] && sha256sum -c --quiet expected) ||
+    { echo "Checksum mismatch – download rejected" >&2; exit 1; }
+files=(app.js sync.js app.css index.html manifest.json README.md VERSION LICENSE)
+mkdir "$tmp/new"
+python3 -I - "$tmp/$asset" "$tmp/new" "\${files[@]}" <<'PY'
+import sys, tarfile
+from pathlib import Path
+archive, out, names = sys.argv[1], Path(sys.argv[2]), set(sys.argv[3:])
+seen = set()
+with tarfile.open(archive, "r:gz") as tar:
+    for member in tar:
+        if member.name.rstrip("/") == "cockpit-cloud-sync" and member.isdir():
+            continue
+        name = member.name.removeprefix("cockpit-cloud-sync/")
+        if (not member.name.startswith("cockpit-cloud-sync/") or name not in names or name in seen
+                or not member.isfile() or member.size > 4 * 1024 * 1024):
+            sys.exit(f"Unexpected release archive entry: {member.name}")
+        (out / name).write_bytes(tar.extractfile(member).read())
+        seen.add(name)
+if seen != names:
+    sys.exit("The release archive is incomplete.")
+PY
+[ "$(cat "$tmp/new/VERSION")" = "\${tag#v}" ] || { echo "The release version does not match its tag" >&2; exit 1; }
 if [ -f "$dest/VERSION" ]; then
-    python3 -c 'import re,sys; p=lambda s: re.fullmatch(r"v?(\\d+)\\.(\\d+)\\.(\\d+)(?:-local)?", s); a=p(sys.argv[1]); b=p(sys.argv[2]); sys.exit(0 if a and b and tuple(map(int,b.groups())) >= tuple(map(int,a.groups())) else 1)' "$(cat "$dest/VERSION")" "$(cat "$tmp/repo/VERSION")" || { echo "Refusing to replace this interface with an older or unrecognised GitHub version." >&2; exit 1; }
+    python3 -I -c 'import re,sys; p=lambda s: re.fullmatch(r"v?(\\d+)\\.(\\d+)\\.(\\d+)(?:-local)?", s); a=p(sys.argv[1]); b=p(sys.argv[2]); sys.exit(0 if a and b and tuple(map(int,b.groups())) >= tuple(map(int,a.groups())) else 1)' "$(cat "$dest/VERSION")" "$(cat "$tmp/new/VERSION")" || { echo "Refusing to replace this interface with an older or unrecognised release." >&2; exit 1; }
 fi
 backup=$(mktemp -d "$backups/backup.XXXXXXXX")
 for f in "\${files[@]}"; do
     if [ -e "$dest/$f" ]; then cp -p -- "$dest/$f" "$backup/$f"; fi
-    install -m 0644 -- "$tmp/repo/$f" "$tmp/$f"
+    install -m 0644 -- "$tmp/new/$f" "$tmp/$f"
 done
 for f in "\${files[@]}"; do mv -f -- "$tmp/$f" "$dest/$f"; done
 printf 'Installed Cloud Sync %s; previous files saved to %s\\n' "$(cat "$dest/VERSION")" "$backup"`;
-    const updatePlugin = () => sh(UPDATE_PLUGIN_SCRIPT, [], { admin: false });
+    const updatePlugin = version => {
+        if (!/^\d+\.\d+\.\d+$/.test(version || "")) fail("Check for updates before installing one.");
+        return sh(UPDATE_PLUGIN_SCRIPT, [REPO, `v${version}`], { admin: false });
+    };
 
     /* ---------- remotes (rclone.conf) ---------- */
 
@@ -969,7 +1008,7 @@ print(json.dumps(result))`;
         PATHS: { ETC, CONF, JOBS, JOBDIR, LIB, LOGS, RUN, RUNNER, CRON },
         DOW, METHODS,
         loadEnv, setup, installRunner, setSchedulePaused, installApt, installLatest, cronService,
-        PLUGIN_VERSION, latestRclone, latestPlugin, compareVersions, updatePlugin,
+        PLUGIN_VERSION, REPO, latestRclone, latestPlugin, compareVersions, updatePlugin,
         loadRemotes, saveRemote, deleteRemote, listDirs, testRemote, mkdir, about,
         loadJobs, applyJobs, newId, jobArgs, commandLine, versionsBase, resetBisync, deleteJobData,
         cronOf, describe, nextCron, parseCron, spec,

@@ -1,43 +1,8 @@
-# cockpit-cloud-sync
-
-# cockpit-cloud-sync
-
 # Cloud Sync – Cockpit plugin
 
-rclone backup and sync jobs on a cron schedule. Laid out like QNAP's backup app, with the same colours, layout and dark mode as the Storage Console plugin.
+rclone backup and sync jobs on a cron schedule, managed from [Cockpit](https://cockpit-project.org/). The layout follows familiar NAS backup apps, with the same colours, layout and dark mode as the Storage Console plugin.
 
-## Job logs and mount checks
-
-Job Logs shows runs with retained log files by default. Select **Include history without log files** to show the retained run summaries too. **Clear log files** clears completed logs for the selected job or all jobs after confirmation and retains those summaries and job settings.
-
-Runner 3 requires Python 3 and `findmnt`. Existing jobs remain readable. Save the jobs in Cockpit or run `sudo /usr/local/sbin/cloud-sync-run --migrate` after the new runner is installed to pin the local endpoints to their currently mounted filesystems. Verify the expected filesystems are mounted before migrating. Published job settings and arguments are saved together; the runner skips obsolete scheduled entries and rejects a changed local mount identity.
-
-Version `1.1.3-local` shows only retained log files in Job Logs by default. Turn on **Include history without log files** to see the retained run summaries after a log has been deleted or expired.
-
-## Version 1.1.1
-
-Settings also offers separate start/stop and enable/disable-at-boot controls for the shared cron service. Stopping or disabling cron affects all cron jobs in the NAS container, not only Cloud Sync. Stopping cron does not stop running jobs; disabling cron does not stop it immediately.
-
-Settings includes a version refresh for rclone and Cloud Sync, an update button for the web interface, and Cloud Sync-only schedule controls. The rclone.org update button is shown when an update check finds a newer version (or when rclone is not installed). The GitHub updater downloads the main branch of `rzv1dk/cockpit-cloud-sync` as the signed-in Cockpit user, backs up the plugin files under `~/.local/share/cockpit/cloud-sync-backups/`, and reloads the page; it does not modify jobs or credentials. Only update if you trust that repository: the plugin can request administrative access. Git, curl, timeout and flock are required.
-
-Pausing Cloud Sync schedules persists across reboot and makes scheduled runs skip without stopping other cron tasks. It does not stop active jobs or prevent manual runs; use the separate Stop running jobs button if needed. Stopping a run cannot undo copies or deletions. A source mount check and protection against overlapping different jobs are still needed before enabling destructive syncs.
-
-Installed per user at `~/.local/share/cockpit/cloud-sync/` (built 2026-11-24). It shows up in Cockpit's menu after a reload.
-
-Files:
-
-| File | What it is |
-|---|---|
-| `manifest.json` | Cockpit menu entry |
-| `index.html` | Page shell |
-| `sync.js` | Background part: rclone config, the job runner script, cron, status |
-| `app.js` | The interface |
-| `app.css` | Styles (copied from Storage Console, with additions) |
-
-## Testing status
-
-- **Interface (`app.js`):** not yet tested in a browser. There was no JavaScript engine on the machine, so only a structural check (balanced brackets) was done.
-- **Job runner:** run end to end against a fake rclone. Argument substitution, the bisync first-run resync, overlap locking, stop and history all work.
+> **Testing status:** simulated tests cover version checks and the GitHub updater (checksum, archive layout, downgrade and tag checks). The job runner has been run end to end against a fake rclone: argument substitution, the bisync first-run resync, overlap locking, stop and history work. The interface has not yet been tested in a real browser.
 
 ## Pages
 
@@ -60,7 +25,7 @@ Files:
   - A two-way sync does a full comparison on its first run.
 - The runner is stored inside `sync.js` (`RUNNER_SCRIPT`). It's versioned, and the plugin reinstalls it automatically when the version changes.
 - Passwords are scrambled by rclone and written straight into a config file only root can read. They're never passed on a command line, where other users on the server could see them.
-- Schedules use the server's time zone (ACDT).
+- Schedules use the server's local time zone.
 - You can run a job from a terminal: `sudo /usr/local/sbin/cloud-sync-run <job-id> manual`. Job ids are listed in `/etc/cron.d/cloud-sync`.
 
 ## Where things are kept on the server
@@ -76,9 +41,17 @@ Files:
 | Run history | `/var/lib/cloud-sync/history.tsv` |
 | Running jobs | `/run/cloud-sync/<id>.pid` |
 
-## To start
+## Install
 
-On Debian or Ubuntu, install the runtime dependencies (Cockpit, rclone, Python 3, util-linux and cron). Settings offers the in-app GitHub updater for the active per-user install, including `XDG_DATA_HOME`. For a system-wide or custom install, use the original installation method and the releases link in Settings.
+For a first install, as the account you sign in to Cockpit with:
+
+1. Download `cockpit-cloud-sync-vX.Y.Z.tar.gz` and `SHA256SUMS` from the [latest release](https://github.com/rzv1dk/cockpit-cloud-sync/releases/latest) and check the archive with `sha256sum -c --ignore-missing SHA256SUMS`.
+2. Extract it into your Cockpit user directory: `mkdir -p ~/.local/share/cockpit && tar -C ~/.local/share/cockpit -xzf cockpit-cloud-sync-vX.Y.Z.tar.gz && mv ~/.local/share/cockpit/cockpit-cloud-sync ~/.local/share/cockpit/cloud-sync`.
+3. Reload Cockpit. **Cloud Sync** appears in the menu. Later updates can be installed from Settings (see [Updates](#updates)).
+
+## First run
+
+On Debian or Ubuntu, install the runtime dependencies (Cockpit, rclone, Python 3, util-linux and cron).
 
 1. Open Cloud Sync and turn on administrative access.
 2. Click **Set up now**. This creates `/etc/cloud-sync`, the runner and the cron file.
@@ -94,3 +67,40 @@ On a computer with a web browser, run `rclone authorize "drive"` (or `"onedrive"
 ## Encrypted remotes
 
 Keep the password, and the optional second password, somewhere safe. Also keep a copy of `/etc/cloud-sync/rclone.conf`. Without the passwords, nobody can recover encrypted backups.
+
+## Updates
+
+**Settings → Components** checks the latest rclone version and the latest published Cloud Sync release. **Update from GitHub** downloads that release's `cockpit-cloud-sync-vX.Y.Z.tar.gz` as the signed-in Cockpit user, checks it against the release's `SHA256SUMS`, accepts only the expected plugin files, refuses older versions, backs up the current files under `~/.local/share/cockpit/cloud-sync-backups/` and reloads the page. It does not modify jobs or credentials. The checksum comes from the same repository, so it is not an independent signature: only update if you trust the repository owner, because the plugin can request administrative access. The in-app updater works for the active per-user installation, including a custom `XDG_DATA_HOME`; for a system-wide or custom install, use the original installation method. Python 3, curl, flock and tar are required.
+
+The rclone.org update button is shown when an update check finds a newer rclone (or when rclone is not installed).
+
+## Schedules and the cron service
+
+Pausing Cloud Sync schedules persists across reboot and makes scheduled runs skip without stopping other cron tasks. It does not stop active jobs or prevent manual runs; use **Stop running jobs** if needed. Stopping a run cannot undo copies or deletions.
+
+Settings also offers separate start/stop and enable/disable-at-boot controls for the shared cron service. Stopping or disabling cron affects all cron jobs on the server, not only Cloud Sync. Stopping cron does not stop running jobs; disabling cron does not stop it immediately.
+
+## Job logs and mount checks
+
+Job Logs shows runs with retained log files by default. Select **Include history without log files** to show the retained run summaries too. **Clear log files** clears completed logs for the selected job or all jobs after confirmation and keeps those summaries and job settings.
+
+The job runner (version 3) requires Python 3 and `findmnt`. Local endpoints are pinned to the filesystem mounted when the job was saved: the runner rejects a changed local mount identity, so a job never copies into or deletes from an empty mount point. After upgrading from an older runner, save the jobs in Cockpit or run `sudo /usr/local/sbin/cloud-sync-run --migrate`, after checking that the expected filesystems are mounted. Published job settings and arguments are saved together; the runner skips obsolete scheduled entries.
+
+## Files
+
+| File | What it is |
+|---|---|
+| `manifest.json` | Cockpit menu entry |
+| `index.html` | Page shell |
+| `sync.js` | Background part: rclone config, the job runner script, cron, status, updates |
+| `app.js` | The interface |
+| `app.css` | Styles (shared with Storage Console, with additions) |
+| `tests/` | Simulated tests, run with `node tests/cloud-sync.test.js` |
+
+## Releases
+
+Pushing a tag such as `v1.2.0` runs `.github/workflows/release.yml`. It checks syntax and that `VERSION`, `sync.js` and the tag agree, runs the tests, builds `cockpit-cloud-sync-vX.Y.Z.tar.gz` with `SHA256SUMS`, and publishes them as a GitHub release. Pull requests run the same checks.
+
+## License
+
+[Apache License 2.0](LICENSE)
