@@ -2,7 +2,7 @@
 
 rclone backup and sync jobs on a cron schedule, managed from [Cockpit](https://cockpit-project.org/). The layout follows familiar NAS backup apps, with the same colours, layout and dark mode as the Storage Console plugin.
 
-> **Testing status:** simulated tests cover version checks and the GitHub updater (checksum, archive layout, downgrade and tag checks). The job runner has been run end to end against a fake rclone: argument substitution, the bisync first-run resync, overlap locking, stop and history work. The interface has not yet been tested in a real browser.
+> **Testing status:** automated tests cover the GitHub updater (checksum, archive layout, downgrade and tag checks), the job runner run end to end against a stand-in rclone (copy, dry run, failures, log pruning, two-way sync, paused schedules, overlap, pinned filesystems and unmounted fstab entries), and every page opened in headless Chrome with sample data. It has not yet been used against real cloud storage in a real Cockpit session.
 
 ## Pages
 
@@ -23,7 +23,7 @@ rclone backup and sync jobs on a cron schedule, managed from [Cockpit](https://c
   - Each run gets its own log. Old logs are deleted after the number of runs set in the job (30 by default).
   - Every run is recorded in the history file.
   - A two-way sync does a full comparison on its first run.
-- The runner is stored inside `sync.js` (`RUNNER_SCRIPT`). It's versioned, and the plugin reinstalls it automatically when the version changes.
+- The runner is the `cloud-sync-run` file shipped with the plugin. It's versioned, and the plugin reinstalls it automatically when the version changes.
 - Passwords are scrambled by rclone and written straight into a config file only root can read. They're never passed on a command line, where other users on the server could see them.
 - Schedules use the server's local time zone.
 - You can run a job from a terminal: `sudo /usr/local/sbin/cloud-sync-run <job-id> manual`. Job ids are listed in `/etc/cron.d/cloud-sync`.
@@ -57,7 +57,7 @@ On Debian or Ubuntu, install the runtime dependencies (Cockpit, rclone, Python 3
 2. Click **Set up now**. This creates `/etc/cloud-sync`, the runner and the cron file.
 3. Install rclone. There are two buttons:
    - **Install latest from rclone.org:** checks the download's checksum before installing.
-   - **Install Ubuntu package (apt):** works, but Ubuntu's package is old (1.60, from 2022).
+   - **Install Ubuntu package (apt):** works, but Ubuntu 24.04 and 26.04 ship rclone 1.60 (from 2022, with security fixes backported), which lacks newer features and backends.
 4. Add a remote, then create a job.
 
 ## Signing in to Google Drive, OneDrive or Dropbox
@@ -84,7 +84,7 @@ Settings also offers separate start/stop and enable/disable-at-boot controls for
 
 Job Logs shows runs with retained log files by default. Select **Include history without log files** to show the retained run summaries too. **Clear log files** clears completed logs for the selected job or all jobs after confirmation and keeps those summaries and job settings.
 
-The job runner (version 3) requires Python 3 and `findmnt`. Local endpoints are pinned to the filesystem mounted when the job was saved: the runner rejects a changed local mount identity, so a job never copies into or deletes from an empty mount point. After upgrading from an older runner, save the jobs in Cockpit or run `sudo /usr/local/sbin/cloud-sync-run --migrate`, after checking that the expected filesystems are mounted. Published job settings and arguments are saved together; the runner skips obsolete scheduled entries.
+The job runner (version 4) requires Python 3 and `findmnt`. It refuses a local path whose filesystem, listed in `/etc/fstab`, is not mounted, so a job never writes into an empty mount point. Local endpoints are pinned to the filesystem mounted when the job was saved: the runner rejects a changed local mount identity, so a job never copies into or deletes from an empty mount point. After upgrading from an older runner, save the jobs in Cockpit or run `sudo /usr/local/sbin/cloud-sync-run --migrate`, after checking that the expected filesystems are mounted. Published job settings and arguments are saved together; the runner skips obsolete scheduled entries.
 
 ## Files
 
@@ -95,11 +95,22 @@ The job runner (version 3) requires Python 3 and `findmnt`. Local endpoints are 
 | `sync.js` | Background part: rclone config, the job runner script, cron, status, updates |
 | `app.js` | The interface |
 | `app.css` | Styles (shared with Storage Console, with additions) |
-| `tests/` | Simulated tests, run with `node tests/cloud-sync.test.js` |
+| `cloud-sync-run` | The job runner, installed as `/usr/local/sbin/cloud-sync-run` |
+| `tests/` | `node tests/cloud-sync.test.js`, `python3 tests/runner.test.py`, and `python3 tests/ui/ui.test.py` (needs `pip install playwright` and Google Chrome) |
 
 ## Releases
 
 Pushing a tag such as `v1.2.0` runs `.github/workflows/release.yml`. It checks syntax and that `VERSION`, `sync.js` and the tag agree, runs the tests, builds `cockpit-cloud-sync-vX.Y.Z.tar.gz` with `SHA256SUMS`, and publishes them as a GitHub release. Pull requests run the same checks.
+
+## Verifying a release
+
+Every release file published from now on is signed by GitHub Actions with a build provenance attestation, which records the repository, workflow and commit that built it. Unlike `SHA256SUMS`, the signature is not stored in this repository, so it also shows the file came from this repository's own release workflow. With the [GitHub CLI](https://cli.github.com/):
+
+```sh
+gh attestation verify cockpit-cloud-sync-vX.Y.Z.tar.gz --repo rzv1dk/cockpit-cloud-sync
+```
+
+Releases published before this change carry only their checksums.
 
 ## License
 

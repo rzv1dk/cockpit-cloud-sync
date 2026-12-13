@@ -73,7 +73,7 @@ file="${fixtures}/$(basename "$url")"
 if [ -n "$out" ]; then cp "$file" "$out"; else cat "$file"; fi
 `, { mode: 0o755 });
 
-    const files = ["app.js", "sync.js", "app.css", "index.html", "manifest.json", "README.md", "VERSION", "LICENSE"];
+    const files = ["app.js", "sync.js", "app.css", "index.html", "manifest.json", "README.md", "VERSION", "LICENSE", "cloud-sync-run"];
     function release(tagName, { extra, tamper, versionText } = {}) {
         const stage = fs.mkdtempSync(path.join(base, "stage-"));
         fs.mkdirSync(path.join(stage, "cockpit-cloud-sync"));

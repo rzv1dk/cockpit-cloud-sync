@@ -28,7 +28,7 @@ const CS = (() => {
     const RUN = "/run/cloud-sync";
     const RUNNER = "/usr/local/sbin/cloud-sync-run";
     const CRON = "/etc/cron.d/cloud-sync";
-    const RUNNER_VERSION = 3;
+    const RUNNER_VERSION = 4;
     const PLUGIN_VERSION = "1.2.0";
     const REPO = "rzv1dk/cockpit-cloud-sync";
 
@@ -157,269 +157,18 @@ exit 0`;
         };
     }
 
-    const RUNNER_SCRIPT = `#!/bin/bash
-# cloud-sync-run – runs one Cloud Sync job.
-# Installed and managed by the Cloud Sync Cockpit plugin; changes here are overwritten.
-# version: ${RUNNER_VERSION}
-set -u
-export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-export HOME=\${HOME:-/root}
-umask 027
-ETC=/etc/cloud-sync LIB=/var/lib/cloud-sync LOGS=/var/log/cloud-sync RUN=/run/cloud-sync
-
-configuration() {
-    /usr/bin/python3 -I /dev/fd/3 "$@" 3<<'PYTHON'
-import contextlib
-import fcntl
-import json
-import os
-from pathlib import Path
-import re
-import subprocess
-import sys
-import tempfile
-import uuid
-
-jobs_path = Path("/etc/cloud-sync/jobs.json")
-cron_path = Path("/etc/cron.d/cloud-sync")
-runner = "/usr/local/sbin/cloud-sync-run"
-job_id = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
-
-
-def mount_identity(path, source=False):
-    resolved = Path(path).resolve()
-    probe = resolved
-    if source and not probe.is_dir():
-        raise ValueError(f"Source directory is unavailable: {path}")
-    while not probe.exists():
-        probe = probe.parent
-    result = subprocess.run(
-        ["findmnt", "--json", "--target", str(probe), "-o", "TARGET,SOURCE,FSTYPE"],
-        capture_output=True, text=True, check=True, timeout=5,
-    )
-    mount, = json.loads(result.stdout)["filesystems"]
-    if mount["target"] == "/" and any(
-            p.parts[1:2] in (("mnt",), ("media",)) for p in (Path(path), resolved)):
-        raise ValueError(f"No data filesystem is mounted for {path}")
-    return mount
-
-
-def local_paths(args):
-    source, destination = args[2:4]
-    paths = [(source, True), (destination, False)]
-    paths += [(a.partition("=")[2], False) for a in args[4:] if a.startswith("--backup-dir=")]
-    return [(p, required) for p, required in paths if p.startswith("/")]
-
-
-def stage(path, data, mode):
-    with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".cloud-sync-", delete=False) as out:
-        try:
-            os.fchmod(out.fileno(), mode)
-            out.write(data)
-            out.flush()
-            os.fsync(out.fileno())
-        except BaseException:
-            os.unlink(out.name)
-            raise
-        return Path(out.name)
-
-
-def current_config():
-    return json.loads(jobs_path.read_text()) if jobs_path.exists() else {"jobs": []}
-
-
-def publish(current, jobs, arguments, cron):
-    generation = uuid.uuid4().hex
-    old_pins = current.get("mounts", {})
-    pins = {}
-    for ident, args in arguments.items():
-        if not job_id.fullmatch(ident) or len(args) < 4 or any(
-                not isinstance(arg, str) or any(c in arg for c in "\\r\\n\\0") for arg in args):
-            raise ValueError("Invalid job arguments.")
-        old = old_pins.get(ident, {})
-        pins[ident] = {path: old[path] if path in old else mount_identity(path, required)
-                       for path, required in local_paths(args)}
-
-    lines = []
-    for line in cron.splitlines():
-        if line.strip() and not line.startswith("#") and "=" not in line.split()[0]:
-            match = re.fullmatch(rf"([0-9*/,\\-]+(?: [0-9*/,\\-]+){{4}}) root {re.escape(runner)} ({job_id.pattern}) schedule(?: [a-f0-9]{{32}})?", line)
-            if not match or match[2] not in arguments:
-                raise ValueError("Invalid Cloud Sync schedule entry.")
-            line = f"{match[1]} root {runner} {match[2]} schedule {generation}"
-        elif not (not line.strip() or line.startswith("#") or line in (
-                "SHELL=/bin/sh", "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", 'MAILTO=""')):
-            raise ValueError("Unexpected Cloud Sync cron setting.")
-        lines.append(line)
-
-    bundle = {"version": 2, "jobs": jobs, "arguments": arguments, "mounts": pins, "generation": generation}
-    with contextlib.ExitStack() as cleanup:
-        config = stage(jobs_path, (json.dumps(bundle, indent=2) + "\\n").encode(), 0o600)
-        cleanup.callback(config.unlink, missing_ok=True)
-        old_cron = stage(cron_path, cron_path.read_bytes(), 0o644) if cron_path.exists() else None
-        if old_cron:
-            cleanup.callback(old_cron.unlink, missing_ok=True)
-        final_cron = "\\n".join(lines) + "\\n"
-        old_entries = [line for line in old_cron.read_text().splitlines()
-                       if re.match(r"^[0-9*/]", line)] if old_cron else []
-        transition = stage(cron_path, (final_cron + "\\n".join(old_entries) + "\\n").encode(), 0o644)
-        cleanup.callback(transition.unlink, missing_ok=True)
-        new_cron = stage(cron_path, final_cron.encode(), 0o644)
-        cleanup.callback(new_cron.unlink, missing_ok=True)
-        # Both schedules can coexist: only the published bundle's generation runs.
-        os.replace(transition, cron_path)
-        try:
-            os.replace(config, jobs_path)
-        except OSError:
-            if old_cron:
-                os.replace(old_cron, cron_path)
-            else:
-                cron_path.unlink()
-            raise
-        try:
-            os.replace(new_cron, cron_path)
-        except OSError:
-            # The transition file is also valid after the commit.
-            pass
-
-
-def main():
-    action = sys.argv[1]
-    if action in ("publish", "migrate"):
-        if os.geteuid() != 0:
-            raise ValueError("Administrative access is required.")
-        with open(jobs_path.parent / ".jobs.lock", "a") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            current = current_config()
-            if action == "publish":
-                data = json.load(sys.stdin)
-                if data["expected"] != current.get("jobs", []):
-                    raise ValueError("Jobs changed in another session. Reload and retry.")
-                publish(current, data["jobs"], data["arguments"], data["cron"])
-            elif not current.get("generation"):
-                jobs = current["jobs"]
-                arguments = {}
-                for job in jobs:
-                    ident = job["id"]
-                    if not job_id.fullmatch(ident):
-                        raise ValueError("Invalid existing job ID.")
-                    arguments[ident] = (jobs_path.parent / "jobs" / f"{ident}.args").read_text().splitlines()
-                publish(current, jobs, arguments, cron_path.read_text() if cron_path.exists() else "")
-        return
-
-    ident, trigger, generation = sys.argv[2:]
-    current = current_config()
-    if trigger == "schedule" and generation != current.get("generation", ""):
-        return 3
-    if "arguments" in current:
-        args = current["arguments"].get(ident)
-        if not args:
-            raise ValueError("Job no longer exists.")
-        pins = current["mounts"][ident]
-    else:
-        args = (jobs_path.parent / "jobs" / f"{ident}.args").read_text().splitlines()
-        pins = None
-    for path, required in local_paths(args):
-        live = mount_identity(path, required)
-        if pins is not None and live != pins.get(path):
-            raise ValueError(f"Filesystem changed for {path}; check the expected mount before retrying.")
-    print("\\n".join(args))
-
-
-try:
-    sys.exit(main())
-except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
-    sys.exit(f"Cloud Sync configuration: {exc}")
-PYTHON
-}
-
-id=\${1:-}
-if [[ $id == --publish || $id == --migrate ]]; then
-    configuration "\${id#--}"
-    exit $?
-fi
-trigger=\${2:-manual}
-[[ $id =~ ^[a-z0-9][a-z0-9-]{0,63}$ ]] || { echo "cloud-sync-run: invalid job id" >&2; exit 2; }
-[[ $trigger =~ ^(schedule|manual|dryrun)$ ]] || trigger=manual
-mkdir -p "$LIB" "$LOGS/$id" "$RUN"
-
-record() { # status rc start end ts stats
-    printf '%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\n' "$id" "$3" "$4" "$1" "$2" "$trigger" "$5" "$6" >> "$LIB/history.tsv"
-}
-
-if [[ $trigger == schedule && -e $ETC/schedule-disabled ]]; then
-    t=$(date +%s); record skipped "" "$t" "$t" "" ""; exit 0
-fi
-
-selection=$(configuration select "$id" "$trigger" "\${3:-}" 2>&1)
-selection_rc=$?
-(( selection_rc == 3 )) && exit 0
-
-exec 9>"$RUN/$id.lock"
-if ! flock -n 9; then
-    t=$(date +%s); record skipped "" "$t" "$t" "" ""; exit 0
-fi
-
-if (( selection_rc == 0 )); then
-    mapfile -t args <<< "$selection"
-else
-    t=$(date +%s)
-    ts=$(date +%Y%m%d-%H%M%S)
-    while [[ -e $LOGS/$id/$ts.log ]]; do sleep 1; ts=$(date +%Y%m%d-%H%M%S); done
-    printf '%s\\n' "$selection" > "$LOGS/$id/$ts.log"
-    record failed "$selection_rc" "$t" "$t" "$ts" ""
-    exit "$selection_rc"
-fi
-keep=30
-if [[ \${args[0]:-} == "#"* ]]; then
-    [[ \${args[0]} =~ keep=([0-9]+) ]] && keep=\${BASH_REMATCH[1]}
-    args=("\${args[@]:1}")
-fi
-(( \${#args[@]} >= 3 )) || { echo "cloud-sync-run: job file is incomplete" >&2; exit 2; }
-
-ts=$(date +%Y%m%d-%H%M%S)
-while [[ -e $LOGS/$id/$ts.log ]]; do sleep 1; ts=$(date +%Y%m%d-%H%M%S); done
-log=$LOGS/$id/$ts.log
-for i in "\${!args[@]}"; do args[i]=\${args[i]//\\{RUN_TS\\}/$ts}; done
-
-extra=()
-[[ $trigger == dryrun ]] && extra+=(--dry-run)
-resync=0
-if [[ \${args[0]} == bisync ]]; then
-    extra+=(--workdir "$LIB/bisync")
-    if [[ ! -e $LIB/$id.bisync-ready ]]; then extra+=(--resync); resync=1; fi
-fi
-
-rm -f "$RUN/$id.stop"
-start=$(date +%s)
-rclone --config "$ETC/rclone.conf" "\${args[@]}" "\${extra[@]}" \\
-    --log-file "$log" --log-level INFO --use-json-log --stats 5s &
-pid=$!
-printf '%s %s %s %s\\n' "$pid" "$start" "$ts" "$trigger" > "$RUN/$id.pid"
-trap 'kill -TERM "$pid" 2>/dev/null' TERM INT HUP
-while :; do
-    wait "$pid"; rc=$?
-    kill -0 "$pid" 2>/dev/null || break
-done
-end=$(date +%s)
-rm -f "$RUN/$id.pid"
-
-[[ -s $log ]] || printf '{"level":"error","msg":"rclone exited with code %s before writing a log (is rclone installed?)"}\\n' "$rc" >> "$log"
-if [[ -e $RUN/$id.stop ]]; then status=stopped; rm -f "$RUN/$id.stop"
-elif (( rc == 0 )); then status=ok
-else status=failed
-fi
-if [[ $status == ok && $resync == 1 && $trigger != dryrun ]]; then touch "$LIB/$id.bisync-ready"; fi
-
-stats=$(tac "$log" 2>/dev/null | grep -a -m1 '"stats"' | tr -d '\\t\\r\\n')
-record "$status" "$rc" "$start" "$end" "$ts" "$stats"
-
-ls -1t "$LOGS/$id"/*.log 2>/dev/null | tail -n +$((keep + 1)) | xargs -r rm -f --
-if (( $(wc -l < "$LIB/history.tsv") > 5000 )); then
-    tail -n 4000 "$LIB/history.tsv" > "$LIB/history.tsv.tmp" && mv -f "$LIB/history.tsv.tmp" "$LIB/history.tsv"
-fi
-exit "$rc"
-`;
+    /* The job runner ships beside this file as cloud-sync-run and is installed as root
+       at RUNNER. Its version line must match RUNNER_VERSION. */
+    async function runnerScript() {
+        let response;
+        try { response = await fetch("cloud-sync-run", { cache: "no-store" }) }
+        catch (e) { fail("Could not read the bundled job runner.") }
+        if (!response.ok) fail("The bundled job runner is missing. Reinstall Cloud Sync.");
+        const text = await response.text();
+        if (!text.startsWith("#!/bin/bash\n") || !text.includes(`\n# version: ${RUNNER_VERSION}\n`))
+            fail("The bundled job runner does not match this version of Cloud Sync. Reinstall Cloud Sync.");
+        return text;
+    }
 
     async function setup() {
         await run(["mkdir", "-p", JOBDIR, LIB, LOGS]);
@@ -433,7 +182,7 @@ exit "$rc"
     }
     async function installRunner() {
         await run(["mkdir", "-p", "/usr/local/sbin"]);
-        await writeFile(RUNNER, RUNNER_SCRIPT, "0755");
+        await writeFile(RUNNER, await runnerScript(), "0755");
     }
     async function setSchedulePaused(paused) {
         await installRunner();
@@ -518,7 +267,7 @@ curl -fsSL --connect-timeout 10 --max-time 90 --max-filesize 10485760 --proto '=
 curl -fsSL --connect-timeout 10 --max-time 30 --max-filesize 65536 --proto '=https' -o "$tmp/SHA256SUMS" "$base/SHA256SUMS"
 (cd "$tmp" && grep -E "^[0-9a-f]{64}  $asset$" SHA256SUMS > expected && [ "$(wc -l < expected)" = 1 ] && sha256sum -c --quiet expected) ||
     { echo "Checksum mismatch – download rejected" >&2; exit 1; }
-files=(app.js sync.js app.css index.html manifest.json README.md VERSION LICENSE)
+files=(app.js sync.js app.css index.html manifest.json README.md VERSION LICENSE cloud-sync-run)
 mkdir "$tmp/new"
 python3 -I - "$tmp/$asset" "$tmp/new" "\${files[@]}" <<'PY'
 import sys, tarfile

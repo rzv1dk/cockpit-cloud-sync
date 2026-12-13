@@ -19,20 +19,28 @@ jobs:
           set -euo pipefail
           node --check app.js
           node --check sync.js
+          bash -n cloud-sync-run
+          grep -q "^# version: $(sed -n 's/^    const RUNNER_VERSION = \([0-9]*\);$/\1/p' sync.js)$" cloud-sync-run
           python3 -m json.tool manifest.json > /dev/null
           version=$(cat VERSION)
           [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
           grep -Fx "    const PLUGIN_VERSION = \"$version\";" sync.js
           if [[ "$GITHUB_REF" == refs/tags/v* ]]; then [[ "$GITHUB_REF_NAME" == "v$version" ]]; fi
       - name: Simulated tests
-        run: node tests/cloud-sync.test.js
+        run: |
+          node tests/cloud-sync.test.js
+          python3 tests/runner.test.py
+      - name: Browser tests
+        run: |
+          pip install --quiet playwright
+          python3 tests/ui/ui.test.py
       - name: Build release archive
         shell: bash
         run: |
           set -euo pipefail
           version=$(cat VERSION)
           mkdir -p build/stage/cockpit-cloud-sync
-          install -m 0644 app.js sync.js app.css index.html manifest.json README.md VERSION LICENSE build/stage/cockpit-cloud-sync/
+          install -m 0644 app.js sync.js app.css index.html manifest.json README.md VERSION LICENSE cloud-sync-run build/stage/cockpit-cloud-sync/
           tar -C build/stage --owner=0 --group=0 --numeric-owner -czf "build/cockpit-cloud-sync-v${version}.tar.gz" cockpit-cloud-sync
           (cd build && sha256sum "cockpit-cloud-sync-v${version}.tar.gz" > SHA256SUMS)
           (cd build && sha256sum -c SHA256SUMS)
@@ -48,11 +56,19 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      id-token: write      # signs the attestation (Sigstore)
+      attestations: write  # stores it with the repository
     steps:
       - uses: actions/download-artifact@v4
         with:
           name: cockpit-cloud-sync-release
           path: build
+      - name: Sign release files (GitHub artifact attestation)
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: |
+            build/*.tar.gz
+            build/SHA256SUMS
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
