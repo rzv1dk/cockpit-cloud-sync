@@ -43,6 +43,8 @@ rclone backup and sync jobs on a cron schedule, managed from [Cockpit](https://c
 
 ## Install
 
+To install or update all four plugins at once (Media Manager, Storage Console, Cloud Sync and System), see [Install or update everything](https://github.com/rzv1dk/cockpit-system#install-or-update-everything). To install only this one:
+
 For a first install, as the account you sign in to Cockpit with:
 
 1. Download `cockpit-cloud-sync-vX.Y.Z.tar.gz` and `SHA256SUMS` from the [latest release](https://github.com/rzv1dk/cockpit-cloud-sync/releases/latest) and check the archive with `sha256sum -c --ignore-missing SHA256SUMS`.
