@@ -86,6 +86,11 @@ with tempfile.TemporaryDirectory() as folder:
     class Quiet(http.server.SimpleHTTPRequestHandler):
         def log_message(self, *args):
             pass
+
+        def end_headers(self):
+            # Cockpit's policy: styles and scripts only from files, never added inline (eval is allowed only for the test's own checks).
+            self.send_header("Content-Security-Policy", "default-src 'self'; script-src 'self' 'unsafe-eval'; connect-src 'self' ws: wss:; form-action 'self'; base-uri 'self'; object-src 'none'; font-src 'self' data:; img-src 'self' data:")
+            super().end_headers()
     handler = functools.partial(Quiet, directory=str(web))
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()

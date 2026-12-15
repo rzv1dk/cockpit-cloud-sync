@@ -55,7 +55,7 @@ jobs:
           set -euo pipefail
           version=$(cat VERSION)
           mkdir -p build/stage/cockpit-cloud-sync
-          install -m 0644 cockpit-kit.js plugin-update.js app.js sync.js app.css index.html manifest.json README.md VERSION LICENSE cockpit-cloud-sync-runner build/stage/cockpit-cloud-sync/
+          install -m 0644 cockpit-kit.js plugin-update.js cockpit-kit.css app.js sync.js app.css index.html manifest.json README.md VERSION LICENSE cockpit-cloud-sync-runner build/stage/cockpit-cloud-sync/
           tar -C build/stage --owner=0 --group=0 --numeric-owner -czf "build/cockpit-cloud-sync-v${version}.tar.gz" cockpit-cloud-sync
           install -m 0644 install.sh build/install.sh
           (cd build && sha256sum "cockpit-cloud-sync-v${version}.tar.gz" install.sh > SHA256SUMS)
