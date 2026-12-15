@@ -500,8 +500,6 @@ const versionPanel = () => typeof PluginUpdate === "undefined" ? null : h("div",
 PAGES.overview = () => {
     const [banners, ready] = gate();
     const head = pageHead("Overview", "Back up, restore and sync this server's folders with cloud and network storage.");
-    const tile = (onclick, ic, color, title, sub, disabled) => h("button", { class: "tile", type: "button", onclick, disabled },
-        h("span", { class: `tic ${color}` }, icon(ic)), h("span", {}, h("div", { class: "tt" }, title), h("div", { class: "ts" }, sub)));
     if (!ready) return [head, banners, versionPanel()];
     const jobs = S.jobs || [], hist = S.status?.history || [];
     const running = S.status ? Object.keys(S.status.running).length : 0;
@@ -511,24 +509,17 @@ PAGES.overview = () => {
     const n = (v, one, many) => `${v} ${v === 1 ? one : many}`;
 
     const upcoming = jobs.map(j => ({ j, t: nextRunWall(j) })).filter(x => x.t).sort((a, b) => a.t - b.t).slice(0, 6);
+    const failedDay = day.filter(r => r.status === "failed").length;
     return [
         head, banners,
-        h("div", { class: "tiles-sec" }, "Create a job"),
-        h("div", { class: "tiles" },
-            tile(needRemote(() => jobModal(null, "backup")), "upload", "c-blue", "Backup", "Copy folders from this server to a remote"),
-            tile(needRemote(() => jobModal(null, "restore")), "download", "c-teal", "Restore", "Bring files back from a remote"),
-            tile(needRemote(() => jobModal(null, "sync")), "sync", "c-violet", "Sync", "Mirror or two-way sync folders"),
-            tile(() => remoteModal(), "cloud", "c-amber", "Add remote", "S3, B2, Google Drive, SFTP, WebDAV…")),
-        h("div", { class: "tiles-sec" }, "Status"),
-        h("div", { class: "tiles" },
-            tile(() => cockpit.location.go(["jobs"]), "sync", "c-slate", n(jobs.length, "job", "jobs"),
-                running ? `${running} running now` : `${jobs.filter(j => j.enabled && j.schedules?.length).length} scheduled`),
-            tile(() => cockpit.location.go(["remotes"]), "cloud", "c-slate", n(nRemotes, "remote", "remotes"), "Cloud and network storage"),
-            tile(() => { S.logf = { job: "", result: "" }; cockpit.location.go(["logs"]) }, day.some(r => r.status === "failed") ? "warn" : "check",
-                day.some(r => r.status === "failed") ? "c-red" : "c-green", "Last 24 hours",
-                `${day.filter(r => r.status === "ok").length} succeeded · ${day.filter(r => r.status === "failed").length} failed`),
-            tile(() => cockpit.location.go(["settings"]), "clock", S.env.cron === "active" ? "c-green" : "c-red", "Scheduler",
-                S.env.cron === "active" ? "Running" : "Not running")),
+        Kit.tiles([
+            { icon: icon("sync"), color: "blue", label: "Jobs", value: String(jobs.length),
+              sub: running ? `${running} running now` : `${jobs.filter(j => j.enabled && j.schedules?.length).length} scheduled`, onclick: () => cockpit.location.go(["jobs"]) },
+            { icon: icon(failedDay ? "warn" : "check"), color: failedDay ? "red" : "green", label: "Last 24 hours", value: String(failedDay ? failedDay : day.filter(r => r.status === "ok").length),
+              sub: failedDay ? `failed · ${day.filter(r => r.status === "ok").length} succeeded` : "succeeded · none failed", onclick: () => { S.logf = { job: "", result: "" }; cockpit.location.go(["logs"]) } },
+            { icon: icon("cloud"), color: "violet", label: "Remotes", value: String(nRemotes), sub: "cloud and network storage", onclick: () => cockpit.location.go(["remotes"]) },
+            { icon: icon("clock"), color: S.env.cron === "active" ? (S.env.schedulePaused ? "amber" : "green") : "red", label: "Schedules",
+              value: S.env.schedulePaused ? "Paused" : S.env.cron === "active" ? "On" : "Not running", sub: `${(S.env.timers || []).length} timers`, onclick: () => cockpit.location.go(["settings"]) }], "Status"),
         h("div", { class: "cols" },
             h("div", { class: "panel" },
                 h("div", { class: "panel-title" }, icon("log"), "Recent activity"),
@@ -544,6 +535,13 @@ PAGES.overview = () => {
                 upcoming.length ? h("table", { class: "grid" }, h("tbody", {}, upcoming.map(({ j, t }) => h("tr", { class: "click", onclick: () => jobModal(j) },
                     h("td", {}, h("div", { class: "name" }, j.name), h("div", { class: "sub" }, `${methodLabel(j)} · ${locText(j.src)} → ${locText(j.dst)}`)),
                     h("td", { class: "nowrap" }, fmtWall(t)))))) : h("div", { class: "empty" }, "Nothing scheduled."))),
+        h("div", { class: "panel ov-create" },
+            h("div", { class: "panel-title" }, icon("plus"), "Create"),
+            h("div", { class: "panel-body row" },
+                btn("Backup", needRemote(() => jobModal(null, "backup")), { ic: "upload" }),
+                btn("Restore", needRemote(() => jobModal(null, "restore")), { ic: "download" }),
+                btn("Sync", needRemote(() => jobModal(null, "sync")), { ic: "sync" }),
+                btn("Add remote", () => remoteModal(), { ic: "cloud" }))),
         versionPanel(),
     ];
 };
@@ -1186,7 +1184,7 @@ function logModal(r) {
 /* ----- Settings ----- */
 
 PAGES.settings = () => {
-    const head = pageHead("Settings", "Components Cloud Sync relies on.");
+    const head = pageHead("Settings", "Alerts, the components Cloud Sync relies on, and where things are kept.");
     if (S.admin === false || !S.env) return [head, gate()[0]];
     const e = S.env;
     const P = CS.PATHS;
@@ -1196,6 +1194,12 @@ PAGES.settings = () => {
         cmp === null ? `Latest: ${v} (installed version could not be compared)` :
         cmp < 0 ? `Update available: ${v}` : cmp === 0 ? `Up to date (${v})` : `Installed version is newer than ${v}`;
     return [head, errBanner("env"),
+        h("div", { class: "panel" },
+            h("div", { class: "panel-title" }, icon("warn"), "Alerts"),
+            h("div", { class: "panel-body" },
+                h("p", {}, "When a backup or sync job fails, Updates' notifications can tell you, with the other plugins' alerts (Updates > Settings > Notifications)."),
+                e.notify === false ? h("p", { class: "muted" }, "Updates' notification helper isn't installed; update Updates to add it.") : null,
+                h("div", { class: "row" }, btn("Open Notifications", () => cockpit.jump("/cockpit-settings/settings"))))),
         h("div", { class: "panel" },
             h("div", { class: "panel-title" }, icon("gear"), "Components", h("span", { class: "spacer" }),
                 btn(S.busy.versions ? "Checking…" : "Refresh versions", refreshVersions, { ic: "refresh", disabled: S.busy.versions })),
@@ -1234,24 +1238,18 @@ PAGES.settings = () => {
                     h("td", {}, `${fmtWall(toWall(nowSec()))} (${tzLabel()})`, Math.abs(e.clockSkew) > 120 ? h("div", { class: "sub" }, `This browser's clock is ${fmtDur(Math.abs(e.clockSkew))} off from the server.`) : null),
                     h("td", {}))))),
         h("div", { class: "panel" },
-            h("div", { class: "panel-title" }, icon("warn"), "Failure alerts"),
-            h("div", { class: "panel-body" },
-                h("p", {}, "When a backup or sync job fails, Updates' notifications can tell you, with the other plugins' alerts (Updates > Settings > Notifications)."),
-                e.notify === false ? h("p", { class: "muted" }, "Updates' notification helper isn't installed; update Updates to add it.") : null,
-                h("div", { class: "row" }, btn("Open Notifications", () => cockpit.jump("/cockpit-settings/settings"))))),
-        h("div", { class: "panel" },
-            h("div", { class: "panel-title" }, icon("folder"), "Where things are kept"),
-            h("table", { class: "grid" }, h("tbody", {}, [
-                ["Remotes (rclone config)", P.CONF], ["Job definitions and arguments", P.JOBS],
-                ["Schedules", "/etc/systemd/system/cockpit-cloud-sync-job-<job>.timer"], ["Run logs", `${P.LOGS}/<job>/`],
-                ["Change records", `${P.LOGS}/*.json`], ["Run history", `${P.LIB}/history.tsv`], ["Root helper", P.RUNNER],
-            ].map(([k, v]) => h("tr", {}, h("td", {}, k), h("td", { class: "mono" }, v)))))),
-        h("div", { class: "panel" },
             h("div", { class: "panel-title" }, icon("info"), "Good to know"),
             h("div", { class: "panel-body prose" },
                 h("p", {}, "Jobs run as root, so they can read every shared folder. Each job only runs once at a time – a run that's due while the previous one is still going is skipped and logged."),
                 h("p", {}, "You can run a job from a terminal with ", h("code", {}, `sudo ${P.RUNNER} run <job-id> manual`), ". Each job's id is part of its timer's name, as in ", h("code", {}, "systemctl list-timers 'cockpit-cloud-sync-job-*'"), "."),
                 h("p", {}, "To restore from an encrypted remote on another machine you need its rclone config section and both passwords – keep a copy of ", h("code", {}, P.CONF), " somewhere safe."))),
+        h("div", { class: "panel" },
+            h("div", { class: "panel-title" }, icon("info"), "About"),
+            h("table", { class: "grid" }, h("tbody", {}, [
+                ["Remotes (rclone config)", P.CONF], ["Job definitions and arguments", P.JOBS],
+                ["Schedules", "/etc/systemd/system/cockpit-cloud-sync-job-<job>.timer"], ["Run logs", `${P.LOGS}/<job>/`],
+                ["Change records", `${P.LOGS}/*.json`], ["Run history", `${P.LIB}/history.tsv`], ["Root helper", P.RUNNER],
+            ].map(([k, v]) => h("tr", {}, h("td", {}, k), h("td", { class: "mono" }, v)))))),
     ];
 };
 
