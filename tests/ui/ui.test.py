@@ -92,6 +92,13 @@ with tempfile.TemporaryDirectory() as folder:
         browser = p.chromium.launch(channel="chrome", args=["--no-sandbox"])
         page = browser.new_page(viewport={"width": 1280, "height": 900})
         errors = []
+        # GitHub's answers for the version check, and the installer's output for Update now.
+        page.add_init_script("""window.ranCommands = []; window.stubSpawn = argv => {
+            window.ranCommands.push(argv);
+            if (argv[0] === "curl") return argv[argv.length - 1].includes("api.github.com") ? JSON.stringify({tag_name: "v1.0.0"}) : "9.9.9\\n";
+            if (argv[0] === "/usr/local/sbin/cockpit-plugins-update") return "== cloud-sync\\n  installing 9.9.9\\n";
+            return "";
+        };""")
         page.on("pageerror", lambda e: errors.append(f"{page.url}: {e}"))
         page.on("console", lambda m: errors.append(f"{page.url}: {m.text}") if m.type == "error" else None)
         page.route("**/cloud-sync/sync.js", lambda route: route.fulfill(
@@ -103,6 +110,14 @@ with tempfile.TemporaryDirectory() as folder:
             page.wait_for_selector(f"h1:has-text('{heading}')", timeout=10000)
             page.wait_for_timeout(300)
             shots(page, name)
+        # The Overview's version check, and its one-click update.
+        open_page("overview")
+        page.wait_for_selector(".pu >> text=Update available: v9.9.9 (main branch)", timeout=10000)
+        page.once("dialog", lambda d: d.accept())
+        page.click(".pu button:text-is('Update now')")
+        page.wait_for_selector(".pu >> text=Finished: reload Cockpit to load the new version", timeout=10000)
+        assert ["/usr/local/sbin/cockpit-plugins-update", "--user", "tester", "--only", "cloud-sync"] in page.evaluate("window.ranCommands")
+        page.evaluate("sessionStorage.clear()")
         # The busiest views: the job editor, a log, and adding a remote.
         open_page("jobs")
         page.get_by_role("button", name="Create job").first.click()
@@ -119,4 +134,4 @@ with tempfile.TemporaryDirectory() as folder:
         browser.close()
     server.shutdown()
     assert not errors, "\n".join(errors)
-print("Overview, Backup & Sync, Remotes, Job Logs and Settings rendered; job editor, log viewer and remote editor opened without errors.")
+print("Overview (with the version check and update), Backup & Sync, Remotes, Job Logs and Settings rendered; job editor, log viewer and remote editor opened without errors.")

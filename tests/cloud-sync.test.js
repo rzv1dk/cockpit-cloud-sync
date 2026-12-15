@@ -35,7 +35,7 @@ const shipped = ["app.js", "sync.js", "README.md", "index.html", "manifest.json"
 for (const pattern of [/ACDT/, /\bmain\/VERSION\b/, /--branch main/, /raw\.githubusercontent/])
     assert.doesNotMatch(shipped, pattern);
 
-/* Cloud Sync has no updater of its own: Settings → Plugins installs, updates and removes it. */
+/* Cloud Sync has no updater of its own: Updates → Plugins installs, updates and removes it. */
 assert.strictEqual(CS.updatePlugin, undefined);
 assert.strictEqual(CS.latestPlugin, undefined);
 console.log("Version and shipped-content tests passed.");

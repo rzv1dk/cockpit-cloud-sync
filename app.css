@@ -350,3 +350,4 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fo
 @media (max-width: 760px) { .swapline { padding-left: 0; } }
 
 .topbar .brand .sub { font-weight: 400; opacity: .8; font-size: 13px; }
+.ov-version { margin-top: 16px; }

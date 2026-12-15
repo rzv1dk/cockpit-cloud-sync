@@ -20,6 +20,7 @@ jobs:
           set -euo pipefail
           node --check app.js
           node --check sync.js
+          node --check plugin-update.js
           bash -n cloud-sync-run
           sh -n install.sh
           shellcheck install.sh
@@ -43,7 +44,7 @@ jobs:
           set -euo pipefail
           version=$(cat VERSION)
           mkdir -p build/stage/cockpit-cloud-sync
-          install -m 0644 app.js sync.js app.css index.html manifest.json README.md VERSION LICENSE cloud-sync-run build/stage/cockpit-cloud-sync/
+          install -m 0644 plugin-update.js app.js sync.js app.css index.html manifest.json README.md VERSION LICENSE cloud-sync-run build/stage/cockpit-cloud-sync/
           tar -C build/stage --owner=0 --group=0 --numeric-owner -czf "build/cockpit-cloud-sync-v${version}.tar.gz" cockpit-cloud-sync
           install -m 0644 install.sh build/install.sh
           (cd build && sha256sum "cockpit-cloud-sync-v${version}.tar.gz" install.sh > SHA256SUMS)

@@ -497,12 +497,17 @@ async function refreshVersions() {
 
 const PAGES = {};
 
+/* The installed version beside the newest on GitHub, with a one-click update through Updates' installer. */
+const versionPanel = () => typeof PluginUpdate === "undefined" ? null : h("div", { class: "panel ov-version" },
+    h("div", { class: "panel-title" }, icon("info"), "Cloud Sync version"),
+    h("div", { class: "panel-body" }, PluginUpdate.panel({ name: "Cloud Sync", repo: "rzv1dk/cockpit-cloud-sync", installer: "cloud-sync",
+        version: CS.PLUGIN_VERSION, versionFile: "VERSION" })));
 PAGES.overview = () => {
     const [banners, ready] = gate();
     const head = pageHead("Overview", "Back up, restore and sync this server's folders with cloud and network storage.");
     const tile = (onclick, ic, color, title, sub, disabled) => h("button", { class: "tile", type: "button", onclick, disabled },
         h("span", { class: `tic ${color}` }, icon(ic)), h("span", {}, h("div", { class: "tt" }, title), h("div", { class: "ts" }, sub)));
-    if (!ready) return [head, banners];
+    if (!ready) return [head, banners, versionPanel()];
     const jobs = S.jobs || [], hist = S.status?.history || [];
     const running = S.status ? Object.keys(S.status.running).length : 0;
     const day = hist.filter(r => r.start > nowSec() - 86400 && r.status !== "skipped");
@@ -544,6 +549,7 @@ PAGES.overview = () => {
                 upcoming.length ? h("table", { class: "grid" }, h("tbody", {}, upcoming.map(({ j, t }) => h("tr", { class: "click", onclick: () => jobModal(j) },
                     h("td", {}, h("div", { class: "name" }, j.name), h("div", { class: "sub" }, `${methodLabel(j)} · ${locText(j.src)} → ${locText(j.dst)}`)),
                     h("td", { class: "nowrap" }, fmtWall(t)))))) : h("div", { class: "empty" }, "Nothing scheduled."))),
+        versionPanel(),
     ];
 };
 
@@ -1185,7 +1191,7 @@ PAGES.settings = () => {
                 h("tr", {},
                     h("td", {}, h("div", { class: "name" }, "Cloud Sync web interface"), h("div", { class: "sub" }, "Installed, updated and removed with the other plugins")),
                     h("td", {}, badge(`Version ${CS.PLUGIN_VERSION}`, "ok")),
-                    h("td", { class: "act" }, h("a", { href: "/cockpit-settings/plugins", onclick: e => { e.preventDefault(); cockpit.jump("/cockpit-settings/plugins") } }, "Settings → Plugins"))),
+                    h("td", { class: "act" }, h("a", { href: "/cockpit-settings/plugins", onclick: e => { e.preventDefault(); cockpit.jump("/cockpit-settings/plugins") } }, "Updates → Plugins"))),
                 h("tr", {},
                     h("td", {}, h("div", { class: "name" }, "Job runner"), h("div", { class: "sub mono" }, P.RUNNER)),
                     h("td", {}, e.runner ? okb(e.runner === e.runnerWanted, `Version ${e.runner}`, `Version ${e.runner} – update available`) : okb(false, "", "Not installed")),

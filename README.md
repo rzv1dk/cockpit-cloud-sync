@@ -6,7 +6,7 @@ rclone backup and sync jobs on a cron schedule, managed from [Cockpit](https://c
 
 ## Pages
 
-- **Overview:** shortcut tiles for Backup, Restore, Sync and Add remote, plus status tiles, recent activity and the next scheduled runs.
+- **Overview:** shortcut tiles for Backup, Restore, Sync and Add remote, plus status tiles, recent activity and the next scheduled runs. At the bottom, **Cloud Sync version** shows the installed version and the newest on GitHub (the latest release, or the main branch if newer); when there is a newer one, **Update now** installs it with the Updates plugin's installer and offers **Reload Cockpit**. Updating needs [Updates](https://github.com/rzv1dk/cockpit-settings) installed.
 - **Backup & Sync:** your jobs, each showing source → destination, schedule, next run, last result and a live progress bar. Each job has Run, Stop, Test run (changes nothing), Logs, Edit, Duplicate, Delete and an on/off schedule switch.
   - **Methods:** Backup (copy, never deletes), Mirror (one-way sync), Two-way sync and Move. Picking a cloud source and a local destination makes it a restore.
   - **Schedules:** every few minutes, hourly, daily, weekly, monthly or a custom cron line, with a preview of the next runs. A job can have several schedules.
@@ -76,7 +76,7 @@ Keep the password, and the optional second password, somewhere safe. Also keep a
 
 ## Updates
 
-Cloud Sync is installed, updated and removed in **Settings → Plugins**, with the other plugins. Jobs and credentials are never changed by an update. **Settings → Components** here checks the latest rclone version.
+Cloud Sync is installed, updated and removed in **Updates → Plugins**, with the other plugins. Jobs and credentials are never changed by an update. **Settings → Components** here checks the latest rclone version.
 
 The rclone.org update button is shown when an update check finds a newer rclone (or when rclone is not installed).
 
