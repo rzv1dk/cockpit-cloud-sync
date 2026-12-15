@@ -97,13 +97,7 @@ function switchIn(checked, onchange, disabled, label) {
         h("input", { type: "checkbox", checked, disabled, "aria-label": label, onchange: e => onchange(e.target.checked) }), h("span"));
 }
 
-function toast(msg, bad = false) {
-    let box = document.querySelector(".toasts");
-    if (!box) { box = h("div", { class: "toasts" }); document.body.append(box) }
-    const t = h("div", { class: `toast ${bad ? "bad" : ""}`, role: "status" }, msg);
-    box.append(t);
-    setTimeout(() => t.remove(), bad ? 10000 : 4000);
-}
+const toast = (msg, bad = false) => Kit.toast(msg, bad);
 
 /* ---------------- modal ---------------- */
 
@@ -398,9 +392,9 @@ const typeLabel = t => TYPES[t] ? TYPES[t].short || TYPES[t].label : t;
 
 const NAV = [
     ["", [["overview", "Overview", "grid"]]],
-    ["Jobs", [["jobs", "Backup & Sync", "sync"], ["logs", "Job Logs", "log"]]],
+    ["Jobs", [["jobs", "Backup & Sync", "sync"]]],
     ["Storage", [["remotes", "Remotes", "cloud"]]],
-    ["System", [["settings", "Settings", "gear"]]],
+    ["System", [["logs", "Logs", "log"], ["settings", "Settings", "gear"]]],
 ];
 
 function render() {
@@ -420,7 +414,8 @@ function render() {
             running ? h("span", { class: "chip" }, h("span", { class: "spin" }), `${running} running`) : null,
             adminChip,
             iconBtn("refresh", "Reload", () => load())),
-        h("div", { class: "main" },
+        S.admin === false ? h("div", { class: "main locked-main" }, Kit.lockScreen("Cloud Sync", "runs backup jobs as root and keeps your storage credentials"))
+        : h("div", { class: "main" },
             h("nav", { class: "sidebar" }, NAV.map(([sec, items]) => [
                 sec ? h("div", { class: "sec" }, sec) : null,
                 items.map(([id, label, ic]) => h("a", {
@@ -468,8 +463,8 @@ function gate() {
         h("div", { class: "row mt" }, btn(S.busy.setup ? "Setting up…" : "Set up now", () => act("setup", CS.setup, "Cloud Sync is ready", "env", "remotes", "jobs", "status"),
             { kind: "primary", ic: "check", disabled: S.busy.setup })))));
     if (e.setup && e.cron !== "active") out.push(h("div", { class: "banner warn" }, icon("clock"), h("div", { class: "txt" },
-        h("b", {}, "The scheduler isn't running. "), "Scheduled jobs won't start until the cron service runs.",
-        h("div", { class: "row mt" }, btn("Start and enable cron", () => act("cron", async () => { await CS.cronService("enable"); await CS.cronService("start") }, "Scheduler started", "env"), { ic: "play", disabled: S.busy.cron })))));
+        h("b", {}, "systemd isn't running. "), "Scheduled jobs are systemd timers, so they won't start here.",
+        )));
     return [out, e.setup];
 }
 
@@ -1060,7 +1055,7 @@ function remoteModal(name) {
 
 PAGES.logs = () => {
     const [banners, ready] = gate();
-    const head = pageHead("Job Logs", "Browse retained log files and optionally show older run summaries.");
+    const head = pageHead("Logs", "Each job's run logs, and every change made to jobs and schedules with who made it.");
     if (!ready) return [head, banners];
     if (!S.status) return [head, banners, errBanner("status") || loading()];
     const f = S.logf;
@@ -1106,8 +1101,29 @@ PAGES.logs = () => {
                         h("td", { class: "sub" }, r.stats ? statsText(r.stats) : "—", r.stats?.lastError ? h("div", { class: "errline", title: r.stats.lastError }, r.stats.lastError) : null),
                         h("td", { class: "act" }, r.logAvailable ? btn("View", null, { kind: "small" }) : h("span", { class: "muted" }, "No log file")))))
             ) : h("div", { class: "empty" }, f.showHistory ? "No runs match these filters." : "No retained log files match these filters.")),
+        changesPanel(),
     ];
 };
+
+/* Every change made to jobs and schedules, with who made it (also shown in Updates > Logs). */
+function changesPanel() {
+    if (S.changes === undefined && !S.busy.changes) {
+        S.busy.changes = true;
+        CS.changes(720).then(r => { S.changes = r.entries }, () => { S.changes = [] }).finally(() => { S.busy.changes = false; render() });
+    }
+    const list = S.changes || [];
+    return h("div", { class: "panel" },
+        h("div", { class: "panel-title" }, icon("log"), "Changes in the last 30 days"),
+        list.length ? h("table", { class: "grid" }, h("tbody", {}, list.slice(0, 200).map(c => h("tr", {},
+            h("td", { class: "nowrap" }, fmtTime(c.at)),
+            h("td", {}, h("div", { class: "name" }, c.title.replace(/^Cloud Sync: /, "")), h("div", { class: "sub" }, c.user ? `by ${c.user}` : "")),
+            h("td", { class: "act" }, btn("Details", () => {
+                openModal({ title: c.title, saveLabel: null, render: () => [h("pre", { class: "logview change-log" }, "Loading…")] });
+                CS.change(c.ref).then(r => { const pre = document.querySelector(".change-log"); if (pre) pre.textContent = r.text },
+                    e => { const pre = document.querySelector(".change-log"); if (pre) pre.textContent = e.message });
+            }, { kind: "small" }))))))
+            : h("div", { class: "empty" }, S.busy.changes ? "Loading…" : "No changes in the last 30 days."));
+}
 const triggerLabel = t => ({ schedule: "Scheduled", manual: "Manual", dryrun: "Test run" }[t] || t);
 
 function fmtLogLine(line) {
@@ -1197,7 +1213,7 @@ PAGES.settings = () => {
                     h("td", {}, e.runner ? okb(e.runner === e.runnerWanted, `Version ${e.runner}`, `Version ${e.runner} – update available`) : okb(false, "", "Not installed")),
                     h("td", { class: "act" }, btn(e.setup ? "Reinstall" : "Set up", () => act("setup", e.setup ? CS.installRunner : CS.setup, "Job runner installed", "env", "jobs"), { disabled: S.busy.setup || S.admin !== true }))),
                 h("tr", {},
-                    h("td", {}, h("div", { class: "name" }, "Cloud Sync schedules"), h("div", { class: "sub" }, "Controls Cloud Sync only, not system cron")),
+                    h("td", {}, h("div", { class: "name" }, "Cloud Sync schedules"), h("div", { class: "sub" }, "Controls Cloud Sync only, not other timers or cron jobs")),
                     h("td", {}, e.schedulePaused ? badge("Paused / disabled", "bad") : badge("Enabled", "ok"),
                         h("div", { class: "sub" }, "Pausing skips scheduled runs; manual runs remain available.")),
                     h("td", { class: "act" }, h("div", { class: "row tight end" },
@@ -1209,35 +1225,32 @@ PAGES.settings = () => {
                             await load("status");
                         }), { disabled: !S.status || !Object.keys(S.status.running || {}).length })))),
                 h("tr", {},
-                    h("td", {}, h("div", { class: "name" }, "Scheduler (cron)"), h("div", { class: "sub mono" }, P.CRON)),
+                    h("td", {}, h("div", { class: "name" }, "Scheduler (systemd timers)"), h("div", { class: "sub mono" }, "cockpit-cloud-sync-job-*.timer")),
                     h("td", {}, h("span", { class: "row tight" }, h("span", { class: `dot ${e.cron === "active" ? "ok" : "bad"}` }), e.cron === "active" ? "Running" : "Not running",
-                        h("span", { class: "muted" }, `· ${e.cronEnabled === "enabled" ? "starts at boot" : "doesn't start at boot"}`))),
-                    h("td", { class: "act" }, h("div", { class: "row tight end" },
-                        e.cron === "active"
-                            ? btn("Stop cron", () => confirmModal("Stop cron service", "This stops the shared cron service for the entire NAS container, including non-Cloud Sync cron jobs. Running jobs are not stopped; stopping cron does not disable it at boot.", "Stop cron", async () => {
-                                await CS.cronService("stop"); await load("env");
-                            }), { disabled: S.busy.cron })
-                            : btn("Start cron", () => act("cron", () => CS.cronService("start"), "Cron started", "env"), { ic: "play", disabled: S.busy.cron }),
-                        e.cronEnabled === "enabled"
-                            ? btn("Disable at boot", () => confirmModal("Disable cron at boot", "This disables the shared cron service at boot for the entire NAS container, including non-Cloud Sync cron jobs. It does not stop cron now.", "Disable cron", async () => {
-                                await CS.cronService("disable"); await load("env");
-                            }), { disabled: S.busy.cron })
-                            : btn("Enable at boot", () => act("cron", () => CS.cronService("enable"), "Cron enabled at boot", "env"), { disabled: S.busy.cron })))),
+                        h("span", { class: "muted" }, `· ${(e.timers || []).length} job${(e.timers || []).length === 1 ? "" : "s"} scheduled`))),
+                    h("td", {})),
                 h("tr", {},
                     h("td", {}, h("div", { class: "name" }, "Server time"), h("div", { class: "sub" }, "Used for all schedules")),
                     h("td", {}, `${fmtWall(toWall(nowSec()))} (${tzLabel()})`, Math.abs(e.clockSkew) > 120 ? h("div", { class: "sub" }, `This browser's clock is ${fmtDur(Math.abs(e.clockSkew))} off from the server.`) : null),
                     h("td", {}))))),
         h("div", { class: "panel" },
+            h("div", { class: "panel-title" }, icon("warn"), "Failure alerts"),
+            h("div", { class: "panel-body" },
+                h("p", {}, "When a backup or sync job fails, Updates' notifications can tell you, with the other plugins' alerts (Updates > Settings > Notifications)."),
+                e.notify === false ? h("p", { class: "muted" }, "Updates' notification helper isn't installed; update Updates to add it.") : null,
+                h("div", { class: "row" }, btn("Open Notifications", () => cockpit.jump("/cockpit-settings/settings"))))),
+        h("div", { class: "panel" },
             h("div", { class: "panel-title" }, icon("folder"), "Where things are kept"),
             h("table", { class: "grid" }, h("tbody", {}, [
-                ["Remotes (rclone config)", P.CONF], ["Job definitions", P.JOBS], ["Generated job arguments", `${P.JOBDIR}/<job>.args`],
-                ["Schedule", P.CRON], ["Logs", `${P.LOGS}/<job>/`], ["Run history", `${P.LIB}/history.tsv`],
+                ["Remotes (rclone config)", P.CONF], ["Job definitions and arguments", P.JOBS],
+                ["Schedules", "/etc/systemd/system/cockpit-cloud-sync-job-<job>.timer"], ["Run logs", `${P.LOGS}/<job>/`],
+                ["Change records", `${P.LOGS}/*.json`], ["Run history", `${P.LIB}/history.tsv`], ["Root helper", P.RUNNER],
             ].map(([k, v]) => h("tr", {}, h("td", {}, k), h("td", { class: "mono" }, v)))))),
         h("div", { class: "panel" },
             h("div", { class: "panel-title" }, icon("info"), "Good to know"),
             h("div", { class: "panel-body prose" },
                 h("p", {}, "Jobs run as root, so they can read every shared folder. Each job only runs once at a time – a run that's due while the previous one is still going is skipped and logged."),
-                h("p", {}, "You can run a job from a terminal with ", h("code", {}, `sudo ${P.RUNNER} <job-id> manual`), ". The job id is shown in ", h("code", {}, P.CRON), "."),
+                h("p", {}, "You can run a job from a terminal with ", h("code", {}, `sudo ${P.RUNNER} run <job-id> manual`), ". Each job's id is part of its timer's name, as in ", h("code", {}, "systemctl list-timers 'cockpit-cloud-sync-job-*'"), "."),
                 h("p", {}, "To restore from an encrypted remote on another machine you need its rclone config section and both passwords – keep a copy of ", h("code", {}, P.CONF), " somewhere safe."))),
     ];
 };

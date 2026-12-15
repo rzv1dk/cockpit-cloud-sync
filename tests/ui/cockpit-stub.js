@@ -35,7 +35,7 @@
                 close() {},
             };
         },
-        dbus: () => ({ proxy: () => ({ Current: "root", wait(fn) { setTimeout(fn, 1) }, addEventListener() {} }), close() {} }),
+        dbus: () => ({ proxy: () => ({ Current: window.limitedAccess ? "none" : "root", wait(fn) { setTimeout(fn, 1) }, addEventListener() {} }), close() {} }),
         user: () => Promise.resolve({ name: "tester", home: "/home/tester" }),
         location: {
             get path() { return window.location.hash.replace(/^#\/?/, "").split("/").filter(Boolean) },

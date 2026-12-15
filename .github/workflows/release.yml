@@ -14,6 +14,14 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Shared kit
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd "." && sha256sum -c --quiet "$GITHUB_WORKSPACE/kit.sha256")
+          if master=$(curl -fsSL https://raw.githubusercontent.com/rzv1dk/cockpit-settings/main/kit/kit.sha256); then
+            [ "$master" = "$(cat kit.sha256)" ] || echo "::warning::The shared kit differs from rzv1dk/cockpit-settings kit/. Copy the newer files in."
+          fi
       - name: Check syntax and versions
         shell: bash
         run: |
@@ -21,10 +29,11 @@ jobs:
           node --check app.js
           node --check sync.js
           node --check plugin-update.js
-          bash -n cloud-sync-run
+          node --check cockpit-kit.js
+          python3 -c 'compile(open("cockpit-cloud-sync-runner").read(), "runner", "exec")'
           sh -n install.sh
           shellcheck install.sh
-          grep -q "^# version: $(sed -n 's/^    const RUNNER_VERSION = \([0-9]*\);$/\1/p' sync.js)$" cloud-sync-run
+          grep -q "^# version: $(sed -n 's/^    const RUNNER_VERSION = \([0-9]*\);$/\1/p' sync.js)$" cockpit-cloud-sync-runner
           python3 -m json.tool manifest.json > /dev/null
           version=$(cat VERSION)
           [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
@@ -38,13 +47,15 @@ jobs:
         run: |
           pip install --quiet playwright
           python3 tests/ui/ui.test.py
+          python3 -m playwright install --with-deps webkit >/dev/null
+          UI_BROWSER=webkit python3 tests/ui/ui.test.py
       - name: Build release archive
         shell: bash
         run: |
           set -euo pipefail
           version=$(cat VERSION)
           mkdir -p build/stage/cockpit-cloud-sync
-          install -m 0644 plugin-update.js app.js sync.js app.css index.html manifest.json README.md VERSION LICENSE cloud-sync-run build/stage/cockpit-cloud-sync/
+          install -m 0644 cockpit-kit.js plugin-update.js app.js sync.js app.css index.html manifest.json README.md VERSION LICENSE cockpit-cloud-sync-runner build/stage/cockpit-cloud-sync/
           tar -C build/stage --owner=0 --group=0 --numeric-owner -czf "build/cockpit-cloud-sync-v${version}.tar.gz" cockpit-cloud-sync
           install -m 0644 install.sh build/install.sh
           (cd build && sha256sum "cockpit-cloud-sync-v${version}.tar.gz" install.sh > SHA256SUMS)

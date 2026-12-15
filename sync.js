@@ -6,30 +6,29 @@
  * validated before use, and no value may contain a line break, so the job files
  * (one argument per line) can't be confused.
  *
- * Layout on the server:
- *   /etc/cloud-sync/rclone.conf          rclone remotes (0600, secrets obscured by rclone)
- *   /etc/cloud-sync/jobs.json            job definitions – the plugin's source of truth
- *   /etc/cloud-sync/jobs/<id>.args       generated rclone arguments, read by the runner
- *   /etc/cron.d/cloud-sync               generated schedule
- *   /usr/local/sbin/cloud-sync-run       job runner (locking, logs, history)
- *   /var/log/cloud-sync/<id>/<ts>.log    rclone JSON logs, one per run
- *   /var/lib/cloud-sync/history.tsv      run history
- *   /run/cloud-sync/<id>.pid             running jobs
+ * Layout on the server (see the root helper, cockpit-cloud-sync-runner, for the details):
+ *   /etc/cockpit-cloud-sync/rclone.conf            rclone remotes (0600, secrets obscured by rclone)
+ *   /etc/cockpit-cloud-sync/jobs.json              job definitions, arguments and expected mounts
+ *   /etc/systemd/system/cockpit-cloud-sync-job-*   each scheduled job's service and timer
+ *   /usr/local/sbin/cockpit-cloud-sync-runner      root helper: runs jobs, publishes timers, reads history
+ *   /var/log/cockpit-cloud-sync/<id>/<ts>.log      rclone JSON logs, one per run; change records beside them
+ *   /var/lib/cockpit-cloud-sync/history.tsv        run history
+ *   /run/cockpit-cloud-sync/<id>.pid               running jobs
  */
 "use strict";
 
 const CS = (() => {
-    const ETC = "/etc/cloud-sync";
+    const ETC = "/etc/cockpit-cloud-sync";
     const CONF = `${ETC}/rclone.conf`;
     const JOBS = `${ETC}/jobs.json`;
     const JOBDIR = `${ETC}/jobs`;
-    const LIB = "/var/lib/cloud-sync";
-    const LOGS = "/var/log/cloud-sync";
-    const RUN = "/run/cloud-sync";
-    const RUNNER = "/usr/local/sbin/cloud-sync-run";
-    const CRON = "/etc/cron.d/cloud-sync";
-    const RUNNER_VERSION = 4;
-    const PLUGIN_VERSION = "1.4.0";
+    const LIB = "/var/lib/cockpit-cloud-sync";
+    const LOGS = "/var/log/cockpit-cloud-sync";
+    const RUN = "/run/cockpit-cloud-sync";
+    const RUNNER = "/usr/local/sbin/cockpit-cloud-sync-runner";
+    const CRON = "";  // schedules are systemd timers since 1.5.0
+    const RUNNER_VERSION = 5;
+    const PLUGIN_VERSION = "1.5.0";
     const REPO = "rzv1dk/cockpit-cloud-sync";
 
     /* ---------- process helpers ---------- */
@@ -118,8 +117,10 @@ echo "rclonePath=$p"
 echo "runner=$(sed -n 's/^# version: \\([0-9]*\\)$/\\1/p' ${RUNNER} 2>/dev/null | head -n1)"
 [ -f ${JOBS} ] && echo "setup=1"
 [ -f ${ETC}/schedule-disabled ] && echo "schedulePaused=1"
-echo "cron=$(systemctl is-active cron 2>/dev/null)"
-echo "cronEnabled=$(systemctl is-enabled cron 2>/dev/null)"
+[ -d /run/systemd/system ] && echo "cron=active" || echo "cron=inactive"
+echo "cronEnabled=enabled"
+for t in /etc/systemd/system/cockpit-cloud-sync-job-*.timer; do [ -e "$t" ] && printf 'timer=%s\\n' "\${t##*/}"; done
+[ -x /usr/local/sbin/cockpit-notify ] && echo "notify=1"
 echo "tz=$(date +%z)"
 echo "tzname=$(date +%Z)"
 echo "now=$(date +%s)"
@@ -143,42 +144,38 @@ exit 0`;
             tzName: e.tzname || "",
             clockSkew: e.now ? Number(e.now) - Math.round(Date.now() / 1000) : 0,
             host: e.host || location.hostname,
+            timers: out.split("\n").filter(l => l.startsWith("timer=")).map(l => l.slice(6)),
+            notify: e.notify === "1",
         };
     }
 
-    /* The job runner ships beside this file as cloud-sync-run and is installed as root
+    /* The root helper ships beside this file as cockpit-cloud-sync-runner and is installed as root
        at RUNNER. Its version line must match RUNNER_VERSION. */
     async function runnerScript() {
         let response;
-        try { response = await fetch("cloud-sync-run", { cache: "no-store" }) }
+        try { response = await fetch("cockpit-cloud-sync-runner", { cache: "no-store" }) }
         catch (e) { fail("Could not read the bundled job runner.") }
         if (!response.ok) fail("The bundled job runner is missing. Reinstall Cloud Sync.");
         const text = await response.text();
-        if (!text.startsWith("#!/bin/bash\n") || !text.includes(`\n# version: ${RUNNER_VERSION}\n`))
+        if (!text.startsWith("#!/usr/bin/python3") || !text.includes(`\n# version: ${RUNNER_VERSION}\n`))
             fail("The bundled job runner does not match this version of Cloud Sync. Reinstall Cloud Sync.");
         return text;
     }
 
+    const helper = async (args, opts = {}) => JSON.parse(await run([RUNNER, ...args], opts));
     async function setup() {
-        await run(["mkdir", "-p", JOBDIR, LIB, LOGS]);
-        await run(["chmod", "0700", ETC]);
-        await run(["chmod", "0750", LIB, LOGS]);
         await installRunner();
-        await sh(`[ -e "$1" ] || : > "$1"; chmod 0600 "$1"`, [CONF]);
-        await sh(`[ -e "$1" ] || printf '{"version":1,"jobs":[]}\\n' > "$1"; chmod 0600 "$1"`, [JOBS]);
+        await helper(["setup"]);
         const jobs = await loadJobs();
         await applyJobs(jobs, jobs.length ? undefined : {});
     }
+    /* Installs the helper, then moves anything from before 1.5.0 over (cron to timers, /etc/cloud-sync). */
     async function installRunner() {
         await run(["mkdir", "-p", "/usr/local/sbin"]);
         await writeFile(RUNNER, await runnerScript(), "0755");
+        await helper(["migrate"]);
     }
-    async function setSchedulePaused(paused) {
-        await installRunner();
-        return sh(paused
-            ? 'test -d "$1"; touch "$1/schedule-disabled"; chmod 0600 "$1/schedule-disabled"'
-            : 'rm -f -- "$1/schedule-disabled"', [ETC]);
-    }
+    const setSchedulePaused = paused => helper(["pause", paused ? "on" : "off"]);
 
     /* ---------- rclone install ---------- */
 
@@ -525,57 +522,33 @@ install -m 0755 "x/rclone-$v-linux-$a/rclone" /usr/local/bin/rclone
         if (expected === undefined) expected = await loadJobs();
         remotes = remotes || await loadRemotes();
         const args = Object.fromEntries(jobs.map(j => [j.id, jobArgs(j, remotes)]));
-        await run([RUNNER, "--publish"], {
+        await run([RUNNER, "publish"], {
             input: JSON.stringify({ expected, jobs, arguments: args, cron: cronFile(jobs) }),
+            environ: [`COCKPIT_CLOUD_SYNC_USER=${(await cockpit.user()).name}`],
         });
     }
 
     async function resetBisync(id) {
         if (!ID_RE.test(id)) fail("Job id is not valid.");
-        await run(["rm", "-f", "--", `${LIB}/${id}.bisync-ready`]);
+        await helper(["reset-bisync", id]);
     }
     async function deleteJobData(id) {
         if (!ID_RE.test(id)) fail("Job id is not valid.");
-        await run(["rm", "-rf", "--", `${LOGS}/${id}`, `${LIB}/${id}.bisync-ready`]);
+        await helper(["delete-job-data", id]);
     }
 
     /* ---------- running ---------- */
 
     function runNow(id, dry = false) {
         if (!ID_RE.test(id)) fail("Job id is not valid.");
-        return run(["systemd-run", "--quiet", "--no-block", "--collect", `--unit=cloud-sync-${id}-${Date.now()}`,
-            `--description=Cloud Sync job ${id}`, RUNNER, id, dry ? "dryrun" : "manual"]);
+        return run(["systemd-run", "--quiet", "--no-block", "--collect", `--unit=cockpit-cloud-sync-manual-${id}-${Date.now()}`,
+            `--description=Cloud Sync job ${id}`, RUNNER, "run", id, dry ? "dryrun" : "manual"]);
     }
     function stop(id) {
         if (!ID_RE.test(id)) fail("Job id is not valid.");
-        return sh(`f=${RUN}/$1.pid; [ -r "$f" ] || exit 0; read -r pid _ < "$f"; [[ $pid =~ ^[0-9]+$ ]] || exit 0; touch ${RUN}/$1.stop; kill -TERM "$pid"`, [id]);
+        return helper(["stop", id]);
     }
 
-    const STATUS_SCRIPT = `
-echo "@@RUNNING"
-for f in ${RUN}/*.pid; do
-    [ -e "$f" ] || continue
-    read -r pid start ts trigger < "$f" || continue
-    id=$(basename "$f" .pid)
-    [ -d "/proc/$pid" ] || continue
-    stats=$(tac "${LOGS}/$id/$ts.log" 2>/dev/null | grep -a -m1 '"stats"' | tr -d '\\t\\r\\n')
-    printf '%s\\t%s\\t%s\\t%s\\t%s\\t%s\\n' "$id" "$pid" "$start" "$ts" "$trigger" "$stats"
-done
-echo "@@HISTORY"
-tail -n 1500 ${LIB}/history.tsv 2>/dev/null
-printf '\\n@@FILES\\n'
-for d in ${LOGS}/*; do
-    [[ -d "$d" && ! -L "$d" ]] || continue
-    id=\${d##*/}
-    [[ $id =~ ^[a-z0-9][a-z0-9-]{0,63}$ ]] || continue
-    for f in "$d"/*.log; do
-        [[ -f "$f" && ! -L "$f" ]] || continue
-        name=\${f##*/}
-        [[ $name =~ ^[0-9]{8}-[0-9]{6}[.]log$ ]] || continue
-        printf '%s\\t%s\\n' "$id" "\${name%.log}"
-    done
-done
-exit 0`;
 
     function parseStats(s) {
         if (!s) return null;
@@ -583,18 +556,13 @@ exit 0`;
     }
 
     async function loadStatus() {
-        const out = await sh(STATUS_SCRIPT);
-        const [, rest = ""] = out.split("@@RUNNING\n");
-        const [runPart = "", historyAndFiles = ""] = rest.split("@@HISTORY\n");
-        const [histPart = "", filePart = ""] = historyAndFiles.split("@@FILES\n");
-        const logFiles = new Set(filePart.split("\n").filter(Boolean));
+        const out = await helper(["status"]);
+        const logFiles = new Set(out.files || []);
         const running = {};
-        for (const l of runPart.split("\n").filter(Boolean)) {
-            const [id, pid, start, ts, trigger, stats] = l.split("\t");
-            running[id] = { pid: +pid, start: +start, ts, trigger, stats: parseStats(stats) };
-        }
-        const history = histPart.split("\n").filter(Boolean).map(l => {
-            const [id, start, end, status, rc, trigger, ts, stats] = l.split("\t");
+        for (const [id, r] of Object.entries(out.running || {}))
+            running[id] = { pid: +r.pid, start: +r.start, ts: r.ts, trigger: r.trigger, stats: parseStats(r.stats) };
+        const history = (out.history || []).map(f => {
+            const [id, start, end, status, rc, trigger, ts, stats] = f;
             return { id, start: +start, end: +end, status, rc, trigger, ts, stats: parseStats(stats),
                 logAvailable: !!ts && logFiles.has(`${id}\t${ts}`) };
         }).filter(r => ID_RE.test(r.id)).reverse();
@@ -603,65 +571,12 @@ exit 0`;
 
     async function readLog(id, ts, n = 1000) {
         if (!ID_RE.test(id) || !TS_RE.test(ts)) fail("Log name is not valid.");
-        return run(["tail", "-n", String(n), "--", `${LOGS}/${id}/${ts}.log`]);
+        return run([RUNNER, "log", id, ts, String(n)]);
     }
 
-    /* Delete only completed run log files, holding the same per-job lock as the runner. */
-    const CLEAR_LOGS_SCRIPT = String.raw`import fcntl,json,os,re,stat,sys
-target,logs,runs=sys.argv[1:]
-valid_id=re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
-valid_log=re.compile(r"^[0-9]{8}-[0-9]{6}\.log$")
-if target and not valid_id.fullmatch(target):
-    raise SystemExit("Invalid job ID")
-result={"removed":0,"busy":0,"errors":[]}
-flags=os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW
-try:
-    logfd=os.open(logs,flags)
-except FileNotFoundError:
-    print(json.dumps(result)); sys.exit(0)
-os.makedirs(runs,mode=0o750,exist_ok=True)
-runfd=os.open(runs,flags)
-try:
-    for job in ([target] if target else os.listdir(logfd)):
-        if not valid_id.fullmatch(job): continue
-        try:
-            jobfd=os.open(job,flags,dir_fd=logfd)
-        except FileNotFoundError:
-            continue
-        except OSError as e:
-            result["errors"].append(job+": "+str(e)); continue
-        lockfd=None
-        try:
-            lockfd=os.open(job+".lock",os.O_WRONLY|os.O_CREAT|os.O_NOFOLLOW,0o600,dir_fd=runfd)
-            if not stat.S_ISREG(os.fstat(lockfd).st_mode):
-                raise OSError("Lock is not a regular file")
-            try:
-                fcntl.flock(lockfd,fcntl.LOCK_EX|fcntl.LOCK_NB)
-            except BlockingIOError:
-                result["busy"]+=1; continue
-            for name in os.listdir(jobfd):
-                if not valid_log.fullmatch(name): continue
-                try:
-                    if stat.S_ISREG(os.stat(name,dir_fd=jobfd,follow_symlinks=False).st_mode):
-                        os.unlink(name,dir_fd=jobfd)
-                        result["removed"]+=1
-                except FileNotFoundError:
-                    continue
-                except OSError as e:
-                    result["errors"].append(job+"/"+name+": "+str(e))
-        except OSError as e:
-            result["errors"].append(job+": "+str(e))
-        finally:
-            if lockfd is not None: os.close(lockfd)
-            os.close(jobfd)
-finally:
-    os.close(runfd)
-    os.close(logfd)
-print(json.dumps(result))`;
     async function clearLogFiles(id = "") {
         if (id && !ID_RE.test(id)) fail("Job id is not valid.");
-        const out = await run(["python3", "-c", CLEAR_LOGS_SCRIPT, id, LOGS, RUN]);
-        const result = JSON.parse(out);
+        const result = await helper(["clear-logs", ...(id ? [id] : [])]);
         if (!Number.isInteger(result.removed) || !Number.isInteger(result.busy) || !Array.isArray(result.errors))
             fail("Unexpected cleanup result.");
         return result;
@@ -680,5 +595,7 @@ print(json.dumps(result))`;
         loadJobs, applyJobs, newId, jobArgs, commandLine, versionsBase, resetBisync, deleteJobData,
         cronOf, describe, nextCron, parseCron, spec,
         runNow, stop, loadStatus, readLog, clearLogFiles,
+        changes: hours => helper(["changes", String(hours)]),
+        change: id => helper(["change", id]),
     };
 })();

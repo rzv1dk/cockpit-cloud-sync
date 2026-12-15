@@ -51,7 +51,9 @@ FIXTURES = r"""
     ];
     const stats = { bytes: 1048576, totalBytes: 4194304, transfers: 3, totalTransfers: 9, speed: 524288, errors: 0, eta: 6 };
     Object.assign(CS, {
-        loadEnv: async () => ({ rclone: "v1.68.2", rclonePath: "/usr/bin/rclone", runner: 4, runnerWanted: 4,
+        changes: async () => ({ entries: [{ at: now - 3600, title: "Cloud Sync: added Photos to B2", user: "tester", ref: "20261215T100000Z-0a1b2c3d" }] }),
+        change: async () => ({ text: "added Photos to B2\nBy: tester\n" }),
+        loadEnv: async () => ({ rclone: "v1.68.2", rclonePath: "/usr/bin/rclone", runner: 5, runnerWanted: 5, timers: ["cockpit-cloud-sync-job-photos-b2.timer", "cockpit-cloud-sync-job-docs-sync.timer"], notify: true,
             setup: true, schedulePaused: false, cron: "active", cronEnabled: "enabled", tzOffset: 0, tzName: "UTC",
             clockSkew: 0, host: "nas" }),
         loadRemotes: async () => ({ b2: { type: "b2", account: "0123" }, nas: { type: "sftp", host: "192.0.2.5", user: "backup" } }),
@@ -74,7 +76,7 @@ FIXTURES = r"""
     });
 })();
 """
-PAGES = {"overview": "Overview", "jobs": "Backup & Sync", "remotes": "Remotes", "logs": "Job Logs", "settings": "Settings"}
+PAGES = {"overview": "Overview", "jobs": "Backup & Sync", "remotes": "Remotes", "logs": "Logs", "settings": "Settings"}
 
 with tempfile.TemporaryDirectory() as folder:
     web = Path(folder)
@@ -89,11 +91,12 @@ with tempfile.TemporaryDirectory() as folder:
     threading.Thread(target=server.serve_forever, daemon=True).start()
     base = f"http://127.0.0.1:{server.server_port}/cloud-sync/index.html"
     with sync_playwright() as p:
-        browser = p.chromium.launch(channel="chrome", args=["--no-sandbox"])
+        browser = (p.webkit.launch() if os.environ.get("UI_BROWSER") == "webkit" else p.chromium.launch(channel="chrome", args=["--no-sandbox"]))
         page = browser.new_page(viewport={"width": 1280, "height": 900})
         errors = []
         # GitHub's answers for the version check, and the installer's output for Update now.
-        page.add_init_script("""window.ranCommands = []; window.stubSpawn = argv => {
+        page.add_init_script("""window.ranCommands = []; window.kitTestConfirm = q => { (window.confirmed = window.confirmed || []).push(q.title); return true; };
+window.stubSpawn = argv => {
             window.ranCommands.push(argv);
             if (argv[0] === "curl") return argv[argv.length - 1].includes("api.github.com") ? JSON.stringify({tag_name: "v1.0.0"}) : "9.9.9\\n";
             if (argv[0] === "/usr/local/sbin/cockpit-plugins-update") return "== cloud-sync\\n  installing 9.9.9\\n";
@@ -113,8 +116,9 @@ with tempfile.TemporaryDirectory() as folder:
         # The Overview's version check, and its one-click update.
         open_page("overview")
         page.wait_for_selector(".pu >> text=Update available: v9.9.9 (main branch)", timeout=10000)
-        page.once("dialog", lambda d: d.accept())
+        page.evaluate("delete window.kitTestConfirm")  # the real dialog, once
         page.click(".pu button:text-is('Update now')")
+        page.click(".ck-dialog button.ck-ok")
         page.wait_for_selector(".pu >> text=Finished: reload Cockpit to load the new version", timeout=10000)
         assert ["/usr/local/sbin/cockpit-plugins-update", "--user", "tester", "--only", "cloud-sync"] in page.evaluate("window.ranCommands")
         page.evaluate("sessionStorage.clear()")
@@ -128,10 +132,23 @@ with tempfile.TemporaryDirectory() as folder:
         open_page("remotes")
         page.get_by_role("button", name="Add remote").first.click()
         page.wait_for_selector(".modal", timeout=5000)
+        # Logs: change records, with their details.
+        open_page("logs")
+        page.wait_for_selector(".panel:has-text('Changes in the last 30 days') >> text=added Photos to B2", timeout=10000)
+        page.locator(".panel:has-text('Changes in the last 30 days') button:has-text('Details')").click()
+        page.wait_for_selector("pre.change-log:has-text('By: tester')", timeout=5000)
+        page.keyboard.press("Escape")
         open_page("settings")
         page.get_by_role("button", name="Refresh versions").first.click()
         page.wait_for_selector("text=Update available: 1.69.0", timeout=5000)
+        # Limited access: only the lock screen.
+        locked = browser.new_page(viewport={"width": 1280, "height": 900})
+        locked.add_init_script("window.limitedAccess = true;")
+        locked.goto(f"{base}?load=locked#/overview")
+        locked.wait_for_selector("h1:text-is('Administrative access needed')", timeout=10000)
+        assert locked.locator(".sidebar").count() == 0
+        locked.close()
         browser.close()
     server.shutdown()
     assert not errors, "\n".join(errors)
-print("Overview (with the version check and update), Backup & Sync, Remotes, Job Logs and Settings rendered; job editor, log viewer and remote editor opened without errors.")
+print("Overview (with the version check and update), Backup & Sync, Remotes, Logs (runs and changes) and Settings rendered; job editor, log viewer and remote editor opened without errors.")

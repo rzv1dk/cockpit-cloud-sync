@@ -1,0 +1,672 @@
+#!/usr/bin/python3 -I
+# cockpit-cloud-sync-runner: Cloud Sync's root helper. Runs jobs, publishes job settings and their
+# systemd timers, and reads run history and logs. Installed and managed by the Cloud Sync Cockpit
+# plugin; changes here are overwritten.
+# version: 5
+"""Commands (JSON or text on standard output, errors on standard error with exit status 1):
+  version | setup | env | status | migrate
+  publish                    job settings as JSON on standard input; writes the timers
+  run ID [schedule|manual|dryrun] [GENERATION]
+  stop ID | log ID TS [LINES] | clear-logs [ID] | reset-bisync ID | delete-job-data ID
+  pause on|off               pause or resume every schedule
+  changes HOURS | change ID  this plugin's change records
+
+Layout on the server:
+  /etc/cockpit-cloud-sync/rclone.conf          rclone remotes (0600, secrets obscured by rclone)
+  /etc/cockpit-cloud-sync/jobs.json            job definitions, arguments and the mounts they expect
+  /etc/systemd/system/cockpit-cloud-sync-job-ID.{service,timer}   each scheduled job
+  /var/log/cockpit-cloud-sync/ID/TS.log        rclone JSON logs, one per run
+  /var/log/cockpit-cloud-sync/*.json|.log      change records (who changed what)
+  /var/lib/cockpit-cloud-sync/history.tsv      run history
+  /run/cockpit-cloud-sync/ID.pid               running jobs
+"""
+import contextlib
+import datetime
+import fcntl
+import json
+import os
+import pwd
+import re
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+from pathlib import Path
+
+RUNNER_VERSION = 5
+RUNNER = "/usr/local/sbin/cockpit-cloud-sync-runner"
+# COCKPIT_CLOUD_SYNC_TEST_ROOT is for the automated tests: it prefixes every path. The installed runner ignores it.
+PREFIX = "" if os.path.realpath(sys.argv[0]) == RUNNER else os.environ.get("COCKPIT_CLOUD_SYNC_TEST_ROOT", "")
+P = lambda path: Path(PREFIX + path)  # noqa: E731
+ETC, LIB, LOGS, RUN = P("/etc/cockpit-cloud-sync"), P("/var/lib/cockpit-cloud-sync"), P("/var/log/cockpit-cloud-sync"), P("/run/cockpit-cloud-sync")
+CONF, JOBS, HISTORY = ETC / "rclone.conf", ETC / "jobs.json", LIB / "history.tsv"
+UNITS = P("/etc/systemd/system")
+FSTAB = P("/etc/fstab")
+UNIT_PREFIX = "cockpit-cloud-sync-job-"
+MARK = "# Managed by Cloud Sync (Cockpit). Changes here are overwritten."
+# Where Cloud Sync kept things before 1.5.0.
+OLD = {"etc": P("/etc/cloud-sync"), "lib": P("/var/lib/cloud-sync"), "logs": P("/var/log/cloud-sync"), "run": P("/run/cloud-sync"),
+       "cron": P("/etc/cron.d/cloud-sync"), "runner": P("/usr/local/sbin/cloud-sync-run")}
+JOB_ID = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
+TS_RE = re.compile(r"\d{8}-\d{6}")
+RUN_ID = re.compile(r"\d{8}T\d{6}Z-[0-9a-f]{8}")
+os.environ["PATH"] = (PREFIX + "/bin:" if PREFIX else "") + "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+
+def fail(message):
+    raise ValueError(message)
+
+
+def need_root():
+    if os.geteuid() != 0 and not PREFIX:
+        fail("Administrative access is required.")
+
+
+def systemd():
+    return not PREFIX and Path("/run/systemd/system").is_dir()
+
+
+def systemctl(*args):
+    if systemd():
+        subprocess.run(["systemctl", *args], capture_output=True, text=True, timeout=60)
+
+
+def acting_user():
+    for var in ("COCKPIT_CLOUD_SYNC_USER", "SUDO_USER"):
+        if os.environ.get(var):
+            return os.environ[var][:64]
+    if os.environ.get("PKEXEC_UID", "").isdigit():
+        with contextlib.suppress(KeyError):
+            return pwd.getpwuid(int(os.environ["PKEXEC_UID"])).pw_name
+    return "an administrator"
+
+
+def log_change(action, details):
+    """A change record: shown in Cloud Sync's Logs and in Updates > Logs."""
+    with contextlib.suppress(OSError):
+        LOGS.mkdir(parents=True, exist_ok=True, mode=0o750)
+        now = datetime.datetime.now(datetime.timezone.utc)
+        ident = now.strftime("%Y%m%dT%H%M%SZ-") + uuid.uuid4().hex[:8]
+        user = acting_user()
+        (LOGS / f"{ident}.log").write_text(f"{action}\nBy: {user}\nAt: {now.astimezone().isoformat(timespec='seconds')}\n\n{details.rstrip()}\n")
+        (LOGS / f"{ident}.json").write_text(json.dumps({"id": ident, "action": f"Cloud Sync: {action}", "status": "ok",
+                                                        "started": now.isoformat(), "finished": now.isoformat(), "user": user}))
+
+
+# ---------- mounts: never copy into, or delete from, an empty mount point ----------
+def fstab_mounts():
+    try:
+        lines = FSTAB.read_text().splitlines()
+    except OSError:
+        return []
+    points = []
+    for line in lines:
+        fields = line.split()
+        if len(fields) >= 3 and not fields[0].startswith("#") and fields[1].startswith("/") and fields[1] != "/" and fields[2] != "swap":
+            points.append(Path(fields[1].replace("\\040", " ")))
+    return points
+
+
+def mount_identity(path, source=False):
+    resolved = Path(path).resolve()
+    probe = resolved
+    if source and not probe.is_dir():
+        fail(f"Source directory is unavailable: {path}")
+    while not probe.exists():
+        probe = probe.parent
+    result = subprocess.run(["findmnt", "--json", "--target", str(probe), "-o", "TARGET,SOURCE,FSTYPE"],
+                            capture_output=True, text=True, check=True, timeout=5)
+    mount, = json.loads(result.stdout)["filesystems"]
+    expected = [p for p in fstab_mounts() if resolved == p or resolved.is_relative_to(p)]
+    if expected:
+        deepest = max(expected, key=lambda p: len(p.parts))
+        if Path(mount["target"]) != deepest and not Path(mount["target"]).is_relative_to(deepest):
+            fail(f"No data filesystem is mounted for {path}")
+    return mount
+
+
+def local_paths(args):
+    """The local folders a job reads or writes: its source, destination and versions folder. The arguments are
+    an optional "# cloud-sync keep=N" line, the rclone command, source, destination, then options."""
+    body = args[1:] if args and args[0].startswith("#") else args
+    source, destination = body[1:3]
+    paths = [(source, True), (destination, False)]
+    paths += [(a.partition("=")[2], False) for a in body[3:] if a.startswith("--backup-dir=")]
+    return [(p, required) for p, required in paths if p.startswith("/")]
+
+
+# ---------- schedules: the page's cron expressions, as systemd timer calendar lines ----------
+DOW = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+
+
+def cron_values(field, low, high, names=None):
+    if field == "*":
+        return None
+    values = set()
+    for part in field.split(","):
+        part, _, step = part.partition("/")
+        step = int(step) if step else 1
+        if part == "*":
+            start, end = low, high
+        elif "-" in part:
+            a, b = part.split("-", 1)
+            start, end = int(a), int(b)
+        else:
+            start = end = int(part)
+            if step != 1:
+                end = high
+        if step < 1 or start < low or end > high or start > end:
+            fail(f"Schedule field out of range: {field}")
+        values.update(range(start, end + 1, step))
+    if names is not None:
+        values = {v % 7 for v in values}
+    return sorted(values)
+
+
+def calendar_lines(expr):
+    """A five-field cron expression as OnCalendar= lines. Cron runs when either the day of the month or the day of the
+    week matches if both are restricted; systemd needs both, so that case becomes two lines."""
+    fields = expr.split()
+    if len(fields) != 5:
+        fail(f"Invalid schedule: {expr}")
+    minute, hour = cron_values(fields[0], 0, 59), cron_values(fields[1], 0, 23)
+    dom, month = cron_values(fields[2], 1, 31), cron_values(fields[3], 1, 12)
+    dow = cron_values(fields[4], 0, 7, names=True)
+    join = lambda vals, width=2: "*" if vals is None else ",".join(f"{v:0{width}d}" for v in vals)  # noqa: E731
+    time_part = f"{join(hour)}:{join(minute)}:00"
+    days = lambda d: "" if d is None else ",".join(DOW[v] for v in d) + " "  # noqa: E731
+    if dom is not None and dow is not None:
+        return [f"*-{join(month)}-{join(dom)} {time_part}", f"{days(dow)}*-{join(month)}-* {time_part}"]
+    return [f"{days(dow)}*-{join(month)}-{join(dom)} {time_part}"]
+
+
+def unit_texts(ident, name, generation, calendars):
+    safe = re.sub(r"[^\x20-\x7e]", "?", name)[:120]
+    service = f"""{MARK}
+[Unit]
+Description=Cloud Sync job: {safe}
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=exec
+ExecStart={RUNNER} run {ident} schedule {generation}
+KillMode=mixed
+"""
+    timer = f"""{MARK}
+[Unit]
+Description=Cloud Sync schedule: {safe}
+
+[Timer]
+{chr(10).join(f"OnCalendar={c}" for c in calendars)}
+Persistent=false
+
+[Install]
+WantedBy=timers.target
+"""
+    return service, timer
+
+
+# ---------- job settings ----------
+def stage(path, data, mode):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".cloud-sync-", delete=False) as out:
+        try:
+            os.fchmod(out.fileno(), mode)
+            out.write(data)
+            out.flush()
+            os.fsync(out.fileno())
+        except BaseException:
+            os.unlink(out.name)
+            raise
+        return Path(out.name)
+
+
+def current_config():
+    return json.loads(JOBS.read_text()) if JOBS.exists() else {"jobs": []}
+
+
+def schedules_from_cron(cron, arguments):
+    """The page sends its schedules as cron lines ("M H D M W root RUNNER ID schedule"); collect them per job."""
+    per_job = {}
+    for line in cron.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" in line.split()[0]:
+            continue
+        match = re.fullmatch(r"([0-9*/,\-]+(?: [0-9*/,\-]+){4}) root \S+ (" + JOB_ID.pattern + r") schedule(?: [a-f0-9]{32})?", line)
+        if not match or match[2] not in arguments:
+            fail("Invalid Cloud Sync schedule entry.")
+        per_job.setdefault(match[2], []).extend(calendar_lines(match[1]))
+    return per_job
+
+
+def write_timers(jobs, per_job, generation):
+    names = {j.get("id"): str(j.get("name") or j.get("id")) for j in jobs if isinstance(j, dict)}
+    UNITS.mkdir(parents=True, exist_ok=True)
+    wanted = set()
+    for ident, calendars in per_job.items():
+        service, timer = unit_texts(ident, names.get(ident, ident), generation, calendars)
+        (UNITS / f"{UNIT_PREFIX}{ident}.service").write_text(service)
+        (UNITS / f"{UNIT_PREFIX}{ident}.timer").write_text(timer)
+        wanted.add(ident)
+    stale = []
+    for unit in UNITS.glob(f"{UNIT_PREFIX}*.timer"):
+        ident = unit.name[len(UNIT_PREFIX):-len(".timer")]
+        if ident not in wanted:
+            stale.append(ident)
+    for ident in stale:
+        systemctl("disable", "--now", f"{UNIT_PREFIX}{ident}.timer")
+        for suffix in (".timer", ".service"):
+            (UNITS / f"{UNIT_PREFIX}{ident}{suffix}").unlink(missing_ok=True)
+    systemctl("daemon-reload")
+    for ident in sorted(wanted):
+        systemctl("enable", "--now", f"{UNIT_PREFIX}{ident}.timer")
+        systemctl("restart", f"{UNIT_PREFIX}{ident}.timer")  # picks up changed calendars
+
+
+def publish(current, jobs, arguments, cron, record=True):
+    generation = uuid.uuid4().hex
+    old_pins = current.get("mounts", {})
+    pins = {}
+    for ident, args in arguments.items():
+        if not JOB_ID.fullmatch(ident) or len([a for a in args if not a.startswith("#")]) < 3 or any(
+                not isinstance(arg, str) or any(c in arg for c in "\r\n\0") for arg in args):
+            fail("Invalid job arguments.")
+        old = old_pins.get(ident, {})
+        pins[ident] = {path: old[path] if path in old else mount_identity(path, required) for path, required in local_paths(args)}
+    per_job = schedules_from_cron(cron, arguments)
+    bundle = {"version": 3, "jobs": jobs, "arguments": arguments, "mounts": pins, "generation": generation,
+              "schedules": per_job}
+    config = stage(JOBS, (json.dumps(bundle, indent=2) + "\n").encode(), 0o600)
+    os.replace(config, JOBS)
+    write_timers(jobs, per_job, generation)
+    if record:
+        before = {j.get("id"): j for j in current.get("jobs", []) if isinstance(j, dict)}
+        after = {j.get("id"): j for j in jobs if isinstance(j, dict)}
+        words = [f"added {after[i].get('name', i)}" for i in after if i not in before] + \
+                [f"removed {before[i].get('name', i)}" for i in before if i not in after] + \
+                [f"changed {after[i].get('name', i)}" for i in after if i in before and before[i] != after[i]]
+        if words:
+            log_change("; ".join(words)[:200], "\n".join(f"{j.get('name', i)}: {', '.join(per_job.get(i, [])) or 'not scheduled'}"
+                                                         for i, j in after.items()))
+
+
+def lock_jobs():
+    ETC.mkdir(parents=True, exist_ok=True, mode=0o700)
+    lock = open(ETC / ".jobs.lock", "a")
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    return lock
+
+
+# ---------- moving over from the earlier layout (cron, /etc/cloud-sync) ----------
+def running_old_jobs():
+    busy = []
+    for pid_file in OLD["run"].glob("*.pid") if OLD["run"].is_dir() else []:
+        with contextlib.suppress(OSError, ValueError, IndexError):
+            if Path(f"/proc/{int(pid_file.read_text().split()[0])}").exists():
+                busy.append(pid_file.stem)
+    return busy
+
+
+def migrate():
+    need_root()
+    done = []
+    if OLD["etc"].is_dir() and not OLD["etc"].is_symlink():
+        busy = running_old_jobs()
+        if busy:
+            fail(f"A job is running ({', '.join(busy)}). Try again when it has finished.")
+        for key, new in (("etc", ETC), ("lib", LIB), ("logs", LOGS)):
+            old = OLD[key]
+            if old.is_dir() and not old.is_symlink():
+                if not new.exists():
+                    new.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.move(str(old), str(new))
+                else:
+                    for item in old.iterdir():
+                        if not (new / item.name).exists():
+                            shutil.move(str(item), str(new / item.name))
+                    shutil.rmtree(old, ignore_errors=True)
+                done.append(f"{old} moved to {new}")
+    # The schedule: cron lines become systemd timers.
+    cron_text = OLD["cron"].read_text() if OLD["cron"].exists() else ""
+    if JOBS.exists() and (cron_text or not list(UNITS.glob(f"{UNIT_PREFIX}*.timer"))):
+        with lock_jobs():
+            current = current_config()
+            arguments = current.get("arguments")
+            if arguments is None:  # the oldest layout: one .args file per job
+                arguments = {j["id"]: (ETC / "jobs" / f"{j['id']}.args").read_text().splitlines() for j in current.get("jobs", [])
+                             if JOB_ID.fullmatch(j.get("id", ""))}
+            if cron_text:
+                cron = cron_text
+            else:
+                cron = "".join(f"{s} root {RUNNER} {i} schedule\n" for i, sched in (current.get("cron") or {}).items() for s in sched)
+            publish(current, current.get("jobs", []), arguments, cron, record=False)
+        if cron_text:
+            done.append("schedules moved from cron to systemd timers")
+    for path in (OLD["cron"], OLD["runner"]):
+        if path.exists() or path.is_symlink():
+            path.unlink()
+            done.append(f"deleted {path}")
+    if done:
+        log_change("moved to systemd timers and /etc/cockpit-cloud-sync", "\n".join(done))
+    return {"done": done}
+
+
+# ---------- running a job ----------
+def record(ident, status, rc, start, end, ts, trigger, stats):
+    LIB.mkdir(parents=True, exist_ok=True, mode=0o750)
+    with HISTORY.open("a") as f:
+        f.write("\t".join(map(str, (ident, start, end, status, rc, trigger, ts, stats))) + "\n")
+    with contextlib.suppress(OSError):
+        lines = HISTORY.read_text().splitlines()
+        if len(lines) > 5000:
+            tmp = stage(HISTORY, ("\n".join(lines[-4000:]) + "\n").encode(), 0o640)
+            os.replace(tmp, HISTORY)
+
+
+def new_ts(ident):
+    (LOGS / ident).mkdir(parents=True, exist_ok=True, mode=0o750)
+    while True:
+        ts = time.strftime("%Y%m%d-%H%M%S")
+        if not (LOGS / ident / f"{ts}.log").exists():
+            return ts
+        time.sleep(1)
+
+
+def run_job(ident, trigger, generation):
+    need_root()
+    if not JOB_ID.fullmatch(ident):
+        fail("Invalid job id.")
+    trigger = trigger if trigger in ("schedule", "manual", "dryrun") else "manual"
+    os.umask(0o027)
+    for d in (LIB, LOGS / ident, RUN):
+        d.mkdir(parents=True, exist_ok=True, mode=0o750)
+    now = int(time.time())
+    if trigger == "schedule" and (ETC / "schedule-disabled").exists():
+        record(ident, "skipped", "", now, now, "", trigger, "")
+        return 0
+    current = current_config()
+    if trigger == "schedule" and generation != current.get("generation", ""):
+        return 0  # a schedule from before the last change; the new timer runs instead
+    lock = open(RUN / f"{ident}.lock", "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        record(ident, "skipped", "", now, now, "", trigger, "")
+        return 0
+    try:
+        args = (current.get("arguments") or {}).get(ident)
+        if not args:
+            fail("Job no longer exists.")
+        for path, required in local_paths(args):
+            live = mount_identity(path, required)
+            if live != current.get("mounts", {}).get(ident, {}).get(path):
+                fail(f"Filesystem changed for {path}; check the expected mount before retrying.")
+    except (ValueError, OSError, subprocess.SubprocessError) as error:
+        ts = new_ts(ident)
+        (LOGS / ident / f"{ts}.log").write_text(json.dumps({"level": "error", "msg": f"Cloud Sync configuration: {error}"}) + "\n")
+        record(ident, "failed", 2, now, now, ts, trigger, "")
+        print(f"Cloud Sync configuration: {error}", file=sys.stderr)
+        return 2
+    keep = 30
+    if args[0].startswith("#"):
+        match = re.search(r"keep=(\d+)", args[0])
+        keep = int(match[1]) if match else keep
+        args = args[1:]
+    ts = new_ts(ident)
+    log = LOGS / ident / f"{ts}.log"
+    args = [a.replace("{RUN_TS}", ts) for a in args]
+    extra, resync = [], False
+    if trigger == "dryrun":
+        extra.append("--dry-run")
+    if args[0] == "bisync":
+        extra += ["--workdir", str(LIB / "bisync")]
+        if not (LIB / f"{ident}.bisync-ready").exists():
+            extra.append("--resync")
+            resync = True
+    (RUN / f"{ident}.stop").unlink(missing_ok=True)
+    start = int(time.time())
+    try:
+        proc = subprocess.Popen(["rclone", "--config", str(CONF), *args, *extra, "--log-file", str(log), "--log-level", "INFO",
+                                 "--use-json-log", "--stats", "5s"], stdin=subprocess.DEVNULL)
+    except OSError as error:
+        log.write_text(json.dumps({"level": "error", "msg": f"Couldn't start rclone: {error} (is rclone installed?)"}) + "\n")
+        record(ident, "failed", 127, start, start, ts, trigger, "")
+        return 127
+    (RUN / f"{ident}.pid").write_text(f"{proc.pid} {start} {ts} {trigger}\n")
+    forward = lambda signum, frame: proc.send_signal(signal.SIGTERM)  # noqa: E731
+    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(sig, forward)
+    while True:
+        try:
+            rc = proc.wait()
+            break
+        except InterruptedError:
+            continue
+    end = int(time.time())
+    (RUN / f"{ident}.pid").unlink(missing_ok=True)
+    if not log.exists() or not log.stat().st_size:
+        with log.open("a") as f:
+            f.write(json.dumps({"level": "error", "msg": f"rclone exited with code {rc} before writing a log (is rclone installed?)"}) + "\n")
+    if (RUN / f"{ident}.stop").exists():
+        status = "stopped"
+        (RUN / f"{ident}.stop").unlink(missing_ok=True)
+    else:
+        status = "ok" if rc == 0 else "failed"
+    if status == "ok" and resync and trigger != "dryrun":
+        (LIB / f"{ident}.bisync-ready").touch()
+    stats = ""
+    with contextlib.suppress(OSError):
+        for line in reversed(log.read_text(errors="replace").splitlines()):
+            if '"stats"' in line:
+                stats = re.sub(r"[\t\r\n]", "", line)
+                break
+    record(ident, status, rc, start, end, ts, trigger, stats)
+    logs = sorted((p for p in (LOGS / ident).glob("*.log") if TS_RE.fullmatch(p.stem)), key=lambda p: p.name, reverse=True)
+    for old in logs[keep:]:
+        old.unlink(missing_ok=True)
+    return 0 if status in ("ok", "stopped") else (rc or 1)
+
+
+def stop(ident):
+    need_root()
+    if not JOB_ID.fullmatch(ident):
+        fail("Invalid job id.")
+    pid_file = RUN / f"{ident}.pid"
+    try:
+        pid = int(pid_file.read_text().split()[0])
+    except (OSError, ValueError, IndexError):
+        return {"stopped": False}
+    (RUN / f"{ident}.stop").touch()
+    with contextlib.suppress(ProcessLookupError):
+        os.kill(pid, signal.SIGTERM)
+    log_change(f"stopped a run of {ident}", f"Job {ident} was stopped by hand.")
+    return {"stopped": True}
+
+
+# ---------- reading ----------
+def status():
+    running = {}
+    for pid_file in RUN.glob("*.pid") if RUN.is_dir() else []:
+        ident = pid_file.stem
+        with contextlib.suppress(OSError, ValueError):
+            pid, start, ts, trigger = pid_file.read_text().split()[:4]
+            if not JOB_ID.fullmatch(ident) or not Path(f"/proc/{int(pid)}").exists():
+                continue
+            stats = ""
+            with contextlib.suppress(OSError):
+                for line in reversed((LOGS / ident / f"{ts}.log").read_text(errors="replace").splitlines()[-400:]):
+                    if '"stats"' in line:
+                        stats = line.strip()
+                        break
+            running[ident] = {"pid": int(pid), "start": int(start), "ts": ts, "trigger": trigger, "stats": stats}
+    history = []
+    with contextlib.suppress(OSError):
+        history = [line.split("\t") for line in HISTORY.read_text(errors="replace").splitlines()[-1500:] if line]
+    files = []
+    for d in LOGS.iterdir() if LOGS.is_dir() else []:
+        if d.is_dir() and not d.is_symlink() and JOB_ID.fullmatch(d.name):
+            files += [f"{d.name}\t{f.stem}" for f in d.glob("*.log") if f.is_file() and not f.is_symlink() and TS_RE.fullmatch(f.stem)]
+    return {"running": running, "history": history, "files": files}
+
+
+def read_log(ident, ts, lines=1000):
+    if not JOB_ID.fullmatch(ident) or not TS_RE.fullmatch(ts):
+        fail("Log name is not valid.")
+    path = LOGS / ident / f"{ts}.log"
+    if path.is_symlink() or not path.is_file():
+        fail("Log is unavailable.")
+    return "\n".join(path.read_text(errors="replace").splitlines()[-max(1, min(lines, 20000)):]) + "\n"
+
+
+def clear_logs(target=""):
+    need_root()
+    if target and not JOB_ID.fullmatch(target):
+        fail("Invalid job ID")
+    result = {"removed": 0, "busy": 0, "errors": []}
+    if not LOGS.is_dir():
+        return result
+    RUN.mkdir(parents=True, exist_ok=True, mode=0o750)
+    for job in [target] if target else [d.name for d in LOGS.iterdir()]:
+        folder = LOGS / job
+        if not JOB_ID.fullmatch(job) or not folder.is_dir() or folder.is_symlink():
+            continue
+        lockfd = os.open(RUN / f"{job}.lock", os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        try:
+            try:
+                fcntl.flock(lockfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                result["busy"] += 1
+                continue
+            for f in folder.glob("*.log"):
+                if TS_RE.fullmatch(f.stem) and stat.S_ISREG(f.lstat().st_mode):
+                    try:
+                        f.unlink()
+                        result["removed"] += 1
+                    except OSError as error:
+                        result["errors"].append(f"{job}/{f.name}: {error}")
+        finally:
+            os.close(lockfd)
+    log_change("cleared run logs" + (f" of {target}" if target else ""), f"{result['removed']} run logs deleted.")
+    return result
+
+
+def changes(hours):
+    if hours not in (1, 6, 24, 168, 720):
+        fail("Invalid log filter.")
+    since = int(time.time()) - hours * 3600
+    out = []
+    for p in sorted(LOGS.glob("*.json"), key=lambda p: p.name, reverse=True)[:1000] if LOGS.is_dir() else []:
+        if p.is_symlink() or not RUN_ID.fullmatch(p.stem):
+            continue
+        with contextlib.suppress(OSError, ValueError, KeyError, TypeError):
+            r = json.loads(p.read_text())
+            at = int(datetime.datetime.fromisoformat(r["started"]).timestamp())
+            if at < since:
+                break
+            out.append({"at": at, "title": str(r.get("action", ""))[:200], "user": r.get("user", ""), "ref": r.get("id")})
+    return {"entries": out}
+
+
+def read_change(ident):
+    if not RUN_ID.fullmatch(ident or ""):
+        fail("Invalid log ID.")
+    p = LOGS / f"{ident}.log"
+    if p.is_symlink() or not p.is_file():
+        fail("Log is unavailable.")
+    return {"text": p.read_text(errors="replace")[-128 * 1024:]}
+
+
+def env():
+    rclone = shutil.which("rclone") or ""
+    version = ""
+    if rclone:
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            version = subprocess.run([rclone, "version"], capture_output=True, text=True, timeout=15).stdout.split("\n")[0]
+    zone = time.strftime("%z")
+    return {"rclonePath": rclone, "rclone": re.sub(r"^rclone\s+", "", version), "runner": RUNNER_VERSION, "setup": JOBS.exists(),
+            "schedulePaused": (ETC / "schedule-disabled").exists(), "scheduler": "active" if Path("/run/systemd/system").is_dir() else "inactive",
+            "tz": zone, "tzname": time.strftime("%Z"), "now": int(time.time()), "host": os.uname().nodename,
+            "timers": sorted(u.name[len(UNIT_PREFIX):-6] for u in UNITS.glob(f"{UNIT_PREFIX}*.timer")) if UNITS.is_dir() else [],
+            "notify": Path("/usr/local/sbin/cockpit-notify").is_file(), "paths": {"etc": str(ETC), "logs": str(LOGS), "lib": str(LIB)}}
+
+
+def setup():
+    need_root()
+    for d, mode in ((ETC, 0o700), (ETC / "jobs", 0o700), (LIB, 0o750), (LOGS, 0o750)):
+        d.mkdir(parents=True, exist_ok=True)
+        d.chmod(mode)
+    if not CONF.exists():
+        CONF.touch()
+    CONF.chmod(0o600)
+    if not JOBS.exists():
+        JOBS.write_text('{"version":3,"jobs":[],"arguments":{},"mounts":{},"generation":""}\n')
+    JOBS.chmod(0o600)
+    return {"setup": True}
+
+
+def main(args):
+    if args == ["version"]:
+        return {"version": RUNNER_VERSION}
+    if args == ["env"]:
+        return env()
+    if args == ["status"]:
+        return status()
+    if args == ["setup"]:
+        return setup()
+    if args == ["migrate"]:
+        return migrate()
+    if args == ["publish"]:
+        need_root()
+        data = json.loads(sys.stdin.read(4 * 1024 * 1024))
+        with lock_jobs():
+            current = current_config()
+            if data["expected"] != current.get("jobs", []):
+                fail("Jobs changed in another session. Reload and retry.")
+            publish(current, data["jobs"], data["arguments"], data["cron"])
+        return {"published": True}
+    if args[:1] == ["run"] and 2 <= len(args) <= 4:
+        sys.exit(run_job(args[1], args[2] if len(args) > 2 else "manual", args[3] if len(args) > 3 else ""))
+    if len(args) == 2 and args[0] == "stop":
+        return stop(args[1])
+    if len(args) in (3, 4) and args[0] == "log":
+        sys.stdout.write(read_log(args[1], args[2], int(args[3]) if len(args) == 4 and args[3].isdigit() else 1000))
+        sys.exit(0)
+    if len(args) in (1, 2) and args[0] == "clear-logs":
+        return clear_logs(args[1] if len(args) == 2 else "")
+    if len(args) == 2 and args[0] in ("reset-bisync", "delete-job-data"):
+        need_root()
+        if not JOB_ID.fullmatch(args[1]):
+            fail("Job id is not valid.")
+        (LIB / f"{args[1]}.bisync-ready").unlink(missing_ok=True)
+        if args[0] == "delete-job-data":
+            shutil.rmtree(LOGS / args[1], ignore_errors=True)
+        return {"done": True}
+    if len(args) == 2 and args[0] == "pause" and args[1] in ("on", "off"):
+        need_root()
+        flag = ETC / "schedule-disabled"
+        if args[1] == "on":
+            flag.touch()
+            flag.chmod(0o600)
+        else:
+            flag.unlink(missing_ok=True)
+        log_change("paused every schedule" if args[1] == "on" else "resumed every schedule", "")
+        return {"paused": args[1] == "on"}
+    if len(args) == 2 and args[0] == "changes" and args[1].isdigit():
+        return changes(int(args[1]))
+    if len(args) == 2 and args[0] == "change":
+        return read_change(args[1])
+    fail("Unknown command.")
+
+
+if __name__ == "__main__":
+    try:
+        result = main(sys.argv[1:])
+        print(json.dumps(result))
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+        print(str(error) or "Failed.", file=sys.stderr)
+        sys.exit(1)
