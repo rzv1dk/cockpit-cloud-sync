@@ -6,7 +6,7 @@ rclone backup and sync jobs on a schedule (systemd timers), managed from [Cockpi
 
 ## Pages
 
-- **Overview:** status tiles (jobs, the last 24 hours, remotes, schedules), recent activity and the next scheduled runs, buttons to create a backup, restore, sync or remote, and the version panel, in the same layout as every plugin in the collection. At the bottom, **Cloud Sync version** shows the installed version and the newest on GitHub (the latest release, or the main branch if newer); when there is a newer one, **Update now** installs it with the Updates plugin's installer and offers **Reload Cockpit**. Updating needs [Updates](https://github.com/rzv1dk/cockpit-settings) installed.
+- **Overview:** status tiles (jobs, the last 24 hours, remotes, schedules), recent activity and the next scheduled runs, buttons to create a backup, restore, sync or remote, and the version panel, in the same layout as every plugin in the collection. At the bottom, **Cloud Sync version** shows the installed version and the newest on GitHub (the latest release, or the main branch if newer); when there is a newer one, **Update now** installs it with the Updates plugin's installer and offers **Reload Cockpit**. Updating needs [Updates](https://github.com/rzv1dk/cockpit-updates) installed.
 - **Backup & Sync:** your jobs, each showing source → destination, schedule, next run, last result and a live progress bar. Each job has Run, Stop, Test run (changes nothing), Logs, Edit, Duplicate, Delete and an on/off schedule switch.
   - **Methods:** Backup (copy, never deletes), Mirror (one-way sync), Two-way sync and Move. Picking a cloud source and a local destination makes it a restore.
   - **Schedules:** every few minutes, hourly, daily, weekly, monthly or a custom cron line, with a preview of the next runs. A job can have several schedules.
@@ -45,7 +45,7 @@ rclone backup and sync jobs on a schedule (systemd timers), managed from [Cockpi
 
 ## Install
 
-To install or update every plugin in the collection at once, see [Install or update everything](https://github.com/rzv1dk/cockpit-settings#install-or-update-everything). To install only this one:
+To install or update every plugin in the collection at once, see [Install or update everything](https://github.com/rzv1dk/cockpit-updates#install-or-update-everything). To install only this one:
 
 ```sh
 curl -fsSL https://github.com/rzv1dk/cockpit-cloud-sync/releases/latest/download/install.sh | sh
