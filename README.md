@@ -90,7 +90,7 @@ Pausing Cloud Sync schedules persists across reboot and makes scheduled runs ski
 
 Job Logs shows runs with retained log files by default. Select **Include history without log files** to show the retained run summaries too. **Clear log files** clears completed logs for the selected job or all jobs after confirmation and keeps those summaries and job settings.
 
-The job runner (version 4) requires Python 3 and `findmnt`. It refuses a local path whose filesystem, listed in `/etc/fstab`, is not mounted, so a job never writes into an empty mount point. Local endpoints are pinned to the filesystem mounted when the job was saved: the runner rejects a changed local mount identity, so a job never copies into or deletes from an empty mount point. After upgrading from an older runner, save the jobs in Cockpit or run `sudo /usr/local/sbin/cloud-sync-run --migrate`, after checking that the expected filesystems are mounted. Published job settings and arguments are saved together; the runner skips obsolete scheduled entries.
+The root helper (version 5) requires Python 3 and `findmnt`. It refuses a local path whose filesystem, listed in `/etc/fstab`, is not mounted, so a job never writes into an empty mount point. Local endpoints are pinned to the filesystem mounted when the job was saved: the runner rejects a changed local mount identity, so a job never copies into or deletes from an empty mount point. Upgrading from 1.4 or earlier moves everything over by itself (`sudo /usr/local/sbin/cockpit-cloud-sync-runner migrate` does it by hand); check that the expected filesystems are mounted first. Published job settings and arguments are saved together; a timer from before the last change doesn't run.
 
 ## Files
 
@@ -102,7 +102,6 @@ The job runner (version 4) requires Python 3 and `findmnt`. It refuses a local p
 | `cockpit-cloud-sync-runner` | Root helper (Python): runs jobs, writes their systemd timers, reads history and logs, keeps change records |
 | `app.js` | The interface |
 | `app.css` | Styles (shared with Storage Console, with additions) |
-| `cloud-sync-run` | The job runner, installed as `/usr/local/sbin/cloud-sync-run` |
 | `install.sh` | Installs, updates or removes Cloud Sync with the shared installer |
 | `tests/` | `node tests/cloud-sync.test.js`, `python3 tests/runner.test.py`, and `python3 tests/ui/ui.test.py` (needs `pip install playwright` and Google Chrome) |
 
