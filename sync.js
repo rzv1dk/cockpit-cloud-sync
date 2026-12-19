@@ -27,8 +27,8 @@ const CS = (() => {
     const RUN = "/run/cockpit-cloud-sync";
     const RUNNER = "/usr/local/sbin/cockpit-cloud-sync-runner";
     const CRON = "";  // schedules are systemd timers since 1.5.0
-    const RUNNER_VERSION = 5;
-    const PLUGIN_VERSION = "1.7.2";
+    const RUNNER_VERSION = 6;
+    const PLUGIN_VERSION = "1.7.3";
     const REPO = "rzv1dk/cockpit-cloud-sync";
 
     /* ---------- process helpers ---------- */
@@ -78,7 +78,10 @@ const CS = (() => {
     const BW_RE = /^[0-9A-Za-z:.,|\- ]{1,200}$/;
     const SYSTEM_DIRS = ["/", "/bin", "/boot", "/dev", "/etc", "/lib", "/lib64", "/proc",
         "/root", "/run", "/sbin", "/sys", "/usr", "/var", "/var/lib", "/var/log", "/home"];
-    const DENY_FLAGS = ["config", "log-file", "password-command", "use-json-log", "rc", "rc-addr", "daemon"];
+    /* Options Cloud Sync sets itself, or that run a program, write a file anywhere or point a backend at another
+       remote: jobs run as root. The root helper refuses the same ones. */
+    const DENY_FLAG = /^(config|log-file|use-json-log|daemon|rc|rc-.*|ask-password|metadata-mapper|cpuprofile|memprofile|.*-command|(.*-)?ssh|.*-remote|.*-upstreams)$/;
+    const LOCATION_FLAG = /^(backup-dir[12]?|compare-dest|copy-dest)$/;
 
     function fail(msg) { throw new Error(msg) }
     const noBreaks = (v, what) => { if (/[\0\n\r]/.test(v)) fail(`${what} cannot contain line breaks.`) };
@@ -220,17 +223,11 @@ install -m 0755 "x/rclone-$v-linux-$a/rclone" /usr/local/bin/rclone
 
     /* ---------- remotes (rclone.conf) ---------- */
 
+    /* The root helper returns the remotes with every password, key and token replaced by "(hidden)": secrets never
+       reach the page. */
     async function loadRemotes() {
-        const out = await run(["rclone", "--config", CONF, "config", "dump"]);
-        const data = JSON.parse(out.trim() || "{}");
+        const data = await helper(["remotes"]);
         return data && typeof data === "object" ? data : {};
-    }
-
-    async function obscure(value) {
-        const out = await run(["rclone", "obscure", "-"], { input: value + "\n" });
-        const v = out.trim();
-        if (!v || /\s/.test(v)) fail("rclone could not obscure the password.");
-        return v;
     }
 
     function checkValue(k, v) {
@@ -240,59 +237,35 @@ install -m 0755 "x/rclone-$v-linux-$a/rclone" /usr/local/bin/rclone
         if (/\s[#;]/.test(v)) fail(`Setting ${k} cannot contain " #" or " ;".`);
     }
 
-    function serialize(remotes) {
-        let out = "";
-        for (const [name, sec] of Object.entries(remotes)) {
-            checkRemoteName(name);
-            out += `[${name}]\n`;
-            out += `type = ${sec.type}\n`;
-            for (const [k, v] of Object.entries(sec)) {
-                if (k === "type" || v === undefined || v === null || v === "") continue;
-                out += `${k} = ${v}\n`;
-            }
-            out += "\n";
-        }
-        return out;
-    }
-
     /* set: plain values to store; secrets: plain passwords to obscure; remove: keys to delete.
-       Keys not mentioned keep their current value. The file is written whole, so secrets never
-       appear on a command line. */
+       Keys not mentioned keep their current value. The root helper merges the change into the stored
+       remote, obscures the passwords and writes the file (0600), so secrets never appear on a command
+       line and stored ones never come back to the page. */
     async function saveRemote(name, type, { set = {}, secrets = {}, remove = [] }, isNew) {
         checkRemoteName(name);
         if (!/^[a-z0-9]{1,32}$/.test(type)) fail("Remote type is not valid.");
-        const all = await loadRemotes();
-        if (isNew && all[name]) fail(`A remote called "${name}" already exists.`);
-        if (!isNew && !all[name]) fail(`Remote "${name}" no longer exists.`);
-        const sec = isNew ? { type } : { ...all[name] };
-        for (const k of remove) delete sec[k];
+        const values = {};
         for (const [k, v] of Object.entries(set)) {
             const val = String(v).trim();
-            if (val === "") { delete sec[k]; continue }
-            checkValue(k, val);
-            sec[k] = val;
+            if (val !== "") checkValue(k, val);
+            values[k] = val;
         }
         for (const [k, v] of Object.entries(secrets)) {
             if (!v) continue;
             noBreaks(v, "Password");
             checkValue(k, "x");
-            sec[k] = await obscure(v);
         }
-        sec.type = type;
-        all[name] = sec;
-        await writeFile(CONF, serialize(all), "0600");
+        await run([RUNNER, "save-remote"], { input: JSON.stringify({ name, type, isNew: !!isNew, set: values, secrets, remove }) });
     }
 
     async function deleteRemote(name) {
-        const all = await loadRemotes();
-        delete all[name];
-        await writeFile(CONF, serialize(all), "0600");
+        await helper(["delete-remote", name]);
     }
 
     const NET = ["--contimeout", "15s", "--timeout", "30s", "--low-level-retries", "2", "--retries", "1"];
 
     async function listDirs(loc) {
-        const s = loc.remote ? `${loc.remote}:${remotePath(loc.path, "Path")}` : localPath(loc.path || "/", "Path");
+        const s = spec(loc);  // checks the remote's name too, so it can't be read as an option
         const out = await run(["timeout", "60", "rclone", "--config", CONF, "lsjson", s, "--dirs-only", "--max-depth", "1", ...NET]);
         return JSON.parse(out || "[]").filter(e => e.IsDir || e.IsBucket).map(e => e.Name).sort((a, b) => a.localeCompare(b));
     }
@@ -496,7 +469,9 @@ install -m 0755 "x/rclone-$v-linux-$a/rclone" /usr/local/bin/rclone
     function extraFlag(l) {
         const m = /^--([a-z0-9][a-z0-9-]*)(?:(=| +)(.*))?$/.exec(l);
         if (!m) fail(`Extra option "${l}" must look like --flag, --flag=value or --flag value.`);
-        if (DENY_FLAGS.includes(m[1]) || m[1].startsWith("rc-")) fail(`--${m[1]} is managed by Cloud Sync and can't be set here.`);
+        if (DENY_FLAG.test(m[1])) fail(`--${m[1]} is managed by Cloud Sync or not allowed in a job.`);
+        if (LOCATION_FLAG.test(m[1]) && !/^(\/|[A-Za-z0-9][A-Za-z0-9_.-]{0,63}:)/.test((m[3] || "").trim()))
+            fail(`--${m[1]} must be a local path or a configured remote (remote:path).`);
         if (m[2] === undefined) return [`--${m[1]}`];
         return [`--${m[1]}=${m[3].trim()}`];
     }

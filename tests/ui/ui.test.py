@@ -53,7 +53,7 @@ FIXTURES = r"""
     Object.assign(CS, {
         changes: async () => ({ entries: [{ at: now - 3600, title: "Cloud Sync: added Photos to B2", user: "tester", ref: "20261215T100000Z-0a1b2c3d" }] }),
         change: async () => ({ text: "added Photos to B2\nBy: tester\n" }),
-        loadEnv: async () => ({ rclone: "v1.68.2", rclonePath: "/usr/bin/rclone", runner: 5, runnerWanted: 5, timers: ["cockpit-cloud-sync-job-photos-b2.timer", "cockpit-cloud-sync-job-docs-sync.timer"], notify: true,
+        loadEnv: async () => ({ rclone: "v1.68.2", rclonePath: "/usr/bin/rclone", runner: 6, runnerWanted: 6, timers: ["cockpit-cloud-sync-job-photos-b2.timer", "cockpit-cloud-sync-job-docs-sync.timer"], notify: true,
             setup: true, schedulePaused: false, cron: "active", cronEnabled: "enabled", tzOffset: 0, tzName: "UTC",
             clockSkew: 0, host: "nas" }),
         loadRemotes: async () => ({ b2: { type: "b2", account: "0123" }, nas: { type: "sftp", host: "192.0.2.5", user: "backup" } }),

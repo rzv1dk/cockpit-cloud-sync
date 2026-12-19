@@ -6,12 +6,20 @@ import json
 import os
 import subprocess
 import tempfile
+import time
 from pathlib import Path
 
 runner = Path(__file__).resolve().parents[1] / "cockpit-cloud-sync-runner"
 FAKE_RCLONE = r'''#!/bin/bash
 # Stand-in rclone: records its arguments, writes a JSON log, exits with $FAKE_RC.
 printf '%s\n' "$@" > "$CALLS/$(date +%s%N)"
+if [[ $1 == obscure ]]; then read -r v; printf 'obscured-%s\n' "$(printf %s "$v" | od -An -tx1 | tr -d ' \n')"; exit 0; fi
+if [[ $3 == config && $4 == dump ]]; then
+    exec python3 -I -c 'import configparser, json, sys
+c = configparser.ConfigParser(interpolation=None, delimiters=("=",))
+c.read(sys.argv[1])
+print(json.dumps({s: dict(c[s]) for s in c.sections()}))' "$2"
+fi
 log=""
 while [[ $# -gt 0 ]]; do [[ $1 == --log-file ]] && log=$2; shift; done
 printf '{"level":"info","msg":"copied","stats":{"bytes":42,"transfers":1}}\n' >> "$log"
@@ -179,7 +187,81 @@ with tempfile.TemporaryDirectory() as folder:
     result, _ = helper("publish", stdin=json.dumps({**request2, "expected": jobs, "cron": "* * * * * root R ../x schedule\n"}))
     assert result.returncode != 0
 
+    # Remotes: secrets are obscured by the helper, never on a command line, and never sent back to the page.
+    conf = etc / "rclone.conf"
+    save = lambda **change: helper("save-remote", stdin=json.dumps(change))
+    result, made = save(name="s3a", type="s3", isNew=True, set={"access_key_id": "AKID", "region": "eu", "token": '{"a":1}'},
+                        secrets={"secret_access_key": "top secret value"})
+    assert result.returncode == 0, result.stderr
+    assert all("top secret value" not in arg for call in made for arg in call), "a password must never be an argument"
+    assert oct(conf.stat().st_mode & 0o777) == "0o600", oct(conf.stat().st_mode)
+    stored = conf.read_text()
+    assert "secret_access_key = obscured-" in stored and "access_key_id = AKID" in stored and "[remote]" in stored, stored
+    shown = json.loads(helper("remotes")[0].stdout)
+    assert shown["s3a"] == {"type": "s3", "access_key_id": "AKID", "region": "eu", "secret_access_key": "(hidden)", "token": "(hidden)"}, shown
+    assert "obscured-" not in json.dumps(shown) and '{"a":1}' not in json.dumps(shown)
+    # Saving what the page has (with "(hidden)") keeps the stored secrets; an empty value removes a setting.
+    result, _ = save(name="s3a", type="s3", set={"access_key_id": "AKID2", "region": "", "token": "(hidden)"}, remove=[])
+    assert result.returncode == 0, result.stderr
+    stored = conf.read_text()
+    assert "secret_access_key = obscured-" in stored and 'token = {"a":1}' in stored and "AKID2" in stored and "region" not in stored, stored
+    # Settings can't add lines or sections, and names and types are checked.
+    for bad in ({"name": "s3a", "type": "s3", "set": {"region": "eu\n[evil]"}}, {"name": "s3a", "type": "s3", "set": {"type": "local"}},
+                {"name": "-x", "type": "s3", "isNew": True}, {"name": "s3b", "type": "s3 x", "isNew": True},
+                {"name": "s3a", "type": "s3", "secrets": {"pass": "a\nb"}}, {"name": "s3a", "type": "s3", "set": {"Bad-Key": "1"}},
+                {"name": "s3a", "type": "s3", "isNew": True}, ["not", "an", "object"]):
+        result, _ = helper("save-remote", stdin=json.dumps(bad))
+        assert result.returncode != 0, bad
+    assert "[evil]" not in conf.read_text()
+    assert json.loads(helper("delete-remote", "s3a")[0].stdout) == {"deleted": True} and "s3a" not in conf.read_text()
+    assert "[remote]" in conf.read_text()
+
+    # Job options that would run a program, write anywhere, or reach another remote are refused, like on the page.
+    base = {"expected": jobs, "jobs": jobs, "cron": ""}
+    for args in (["copy", src, dst, "--metadata-mapper=/bin/sh"], ["copy", src, dst, "--sftp-ssh=sh -c id"],
+                 ["copy", src, dst, "--webdav-bearer-token-command=id"], ["copy", src, dst, "--config=/tmp/x"],
+                 ["copy", src, dst, "--password_command=id"], ["copy", src, dst, "--rc"], ["copy", src, dst, "--cpuprofile=/etc/x"],
+                 ["copy", src, dst, "--backup-dir=:sftp,ssh='id':x"], ["copy", src, dst, "--compare-dest", "b2,ssh=id:x"],
+                 ["copy", src, dst, "--crypt-remote=:local:/"], ["copy", src, dst, "--", "/x"], ["copy", ":sftp,ssh=id:", dst],
+                 ["copy", "remote,ssh=id:x", dst], ["config", "show", dst], ["copy", "--config=/x", dst]):
+        result, _ = helper("publish", stdin=json.dumps({**base, "arguments": {"backup": ["# cloud-sync keep=2", *args]}}))
+        assert result.returncode != 0, args
+    result, _ = helper("publish", stdin=json.dumps({**base, "arguments": {"backup": ["# cloud-sync keep=2", "sync", src, "remote:bucket",
+                                                                                     "--filter=- *.tmp", "--backup-dir=remote:bucket.versions/{RUN_TS}",
+                                                                                     "--bwlimit=08:00,1M 19:00,off", "-v"]}}))
+    assert result.returncode == 0, result.stderr
+
+    # A job name can't add lines to a change record (such as a false "By:"), or a systemd specifier to its unit.
+    named = [{"id": "backup", "name": "x\nBy: someone else 100%"}]
+    result, _ = helper("publish", stdin=json.dumps({"expected": jobs, "jobs": named, "arguments": {"backup": ["copy", src, "remote:bucket"]},
+                                                    "cron": "0 3 * * * root R backup schedule\n"}))
+    assert result.returncode == 0, result.stderr
+    ref = json.loads(helper("changes", "24")[0].stdout)["entries"][0]["ref"]
+    text = json.loads(helper("change", ref)[0].stdout)["text"]
+    assert [line for line in text.splitlines() if line.startswith("By: ")] == ["By: tester"], text
+    assert "Description=Cloud Sync job: x?By: someone else 100%%" in (units / "cockpit-cloud-sync-job-backup.service").read_text()
+
+    # Stop only signals the job's own rclone, not a process that reused a stale pid file's number.
+    bystander = subprocess.Popen(["sleep", "30"])
+    (root / "run/cockpit-cloud-sync/backup.pid").write_text(f"{bystander.pid} 0 20261201-020000 manual\n")
+    assert json.loads(helper("stop", "backup")[0].stdout) == {"stopped": False} and bystander.poll() is None
+    bystander.kill()
+    (root / "run/cockpit-cloud-sync/backup.pid").unlink()
+    stopper = [*named, {"id": "stopper", "name": "Stopper"}]
+    result, _ = helper("publish", stdin=json.dumps({"expected": named, "jobs": stopper, "cron": "",
+                                                    "arguments": {"backup": ["copy", src, "remote:bucket"], "stopper": ["copy", dst, "remote:bucket"]}}))
+    assert result.returncode == 0, result.stderr
+    running = subprocess.Popen(["python3", str(runner), "run", "stopper", "manual"], env={**env, "FAKE_SLEEP": "2"})
+    for _ in range(100):
+        if (root / "run/cockpit-cloud-sync/stopper.pid").exists():
+            break
+        time.sleep(0.05)
+    assert json.loads(helper("stop", "stopper")[0].stdout) == {"stopped": True}
+    running.wait(timeout=30)
+    assert last()[3] == "stopped", last()
+
     # The installed copy never honours the test root.
     assert 'os.path.realpath(sys.argv[0]) == RUNNER else os.environ.get("COCKPIT_CLOUD_SYNC_TEST_ROOT"' in runner.read_text()
 print("Runner: move from cron and /etc/cloud-sync, timers from schedules, run, dry run, failure, log pruning, publish generations, "
-      "change records, bisync, pause, overlap, status, logs, pinned mount, fstab and input tests passed.")
+      "change records, bisync, pause, overlap, status, logs, pinned mount, fstab, input, remotes (hidden secrets), "
+      "denied job options, one-line change records and stop tests passed.")

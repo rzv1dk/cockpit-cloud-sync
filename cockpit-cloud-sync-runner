@@ -2,7 +2,7 @@
 # cockpit-cloud-sync-runner: Cloud Sync's root helper. Runs jobs, publishes job settings and their
 # systemd timers, and reads run history and logs. Installed and managed by the Cloud Sync Cockpit
 # plugin; changes here are overwritten.
-# version: 5
+# version: 6
 """Commands (JSON or text on standard output, errors on standard error with exit status 1):
   version | setup | env | status | migrate
   publish                    job settings as JSON on standard input; writes the timers
@@ -10,6 +10,9 @@
   stop ID | log ID TS [LINES] | clear-logs [ID] | reset-bisync ID | delete-job-data ID
   pause on|off               pause or resume every schedule
   changes HOURS | change ID  this plugin's change records
+  remotes                    the rclone remotes as JSON, with every secret replaced by "(hidden)"
+  save-remote                a remote's changes as JSON on standard input; secrets are obscured here
+  delete-remote NAME
 
 Layout on the server:
   /etc/cockpit-cloud-sync/rclone.conf          rclone remotes (0600, secrets obscured by rclone)
@@ -37,7 +40,7 @@ import time
 import uuid
 from pathlib import Path
 
-RUNNER_VERSION = 5
+RUNNER_VERSION = 6
 RUNNER = "/usr/local/sbin/cockpit-cloud-sync-runner"
 # COCKPIT_CLOUD_SYNC_TEST_ROOT is for the automated tests: it prefixes every path. The installed runner ignores it.
 PREFIX = "" if os.path.realpath(sys.argv[0]) == RUNNER else os.environ.get("COCKPIT_CLOUD_SYNC_TEST_ROOT", "")
@@ -168,8 +171,14 @@ def logs_clear():
     return {**logs_info(), "removed": removed}
 
 
+def one_line(text):
+    """Text from a job's settings, on one line, so it can't add lines (such as a false "By:") to a change record."""
+    return re.sub(r"[\x00-\x1f\x7f]", " ", str(text))
+
+
 def log_change(action, details):
     """A change record: shown in Cloud Sync's Logs and in Updates > Logs."""
+    action = one_line(action)
     with contextlib.suppress(OSError):
         LOGS.mkdir(parents=True, exist_ok=True, mode=0o750)
         now = datetime.datetime.now(datetime.timezone.utc)
@@ -269,7 +278,7 @@ def calendar_lines(expr):
 
 
 def unit_texts(ident, name, generation, calendars):
-    safe = re.sub(r"[^\x20-\x7e]", "?", name)[:120]
+    safe = re.sub(r"[^\x20-\x7e]", "?", name)[:120].replace("%", "%%")  # "%" starts a systemd specifier
     service = f"""{MARK}
 [Unit]
 Description=Cloud Sync job: {safe}
@@ -352,6 +361,41 @@ def write_timers(jobs, per_job, generation):
         systemctl("restart", f"{UNIT_PREFIX}{ident}.timer")  # picks up changed calendars
 
 
+METHODS = ("copy", "sync", "bisync", "move")
+# A local path, or a configured remote's name and a path. Not an on-the-fly remote (":sftp,ssh=...:") or a connection
+# string ("name,option=value:"), which could set options such as an external command.
+LOCATION = re.compile(r"/.*|[A-Za-z0-9][A-Za-z0-9_.-]{0,63}:.*", re.S)
+# Options that Cloud Sync sets itself, or that run a program, write a file anywhere or point a backend at another
+# remote: as root, any of them could run commands or change files outside the job. The page refuses the same ones.
+DENIED_FLAG = re.compile(r"config|log-file|use-json-log|daemon|rc|rc-.*|ask-password|metadata-mapper|cpuprofile|memprofile"
+                         r"|.*-command|(.*-)?ssh|.*-remote|.*-upstreams")
+LOCATION_FLAG = re.compile(r"backup-dir[12]?|compare-dest|copy-dest")
+
+
+def check_arguments(args):
+    """The checks the page makes, again here: a page bug or a hand-made request can't add a denied option."""
+    body = args[1:] if args[0].startswith("#") else args
+    if body[0] not in METHODS:
+        fail("Invalid job method.")
+    for loc in body[1:3]:
+        if not LOCATION.fullmatch(loc):
+            fail("Invalid job source or destination.")
+    options = body[3:]
+    for i, arg in enumerate(options):
+        if arg == "--":
+            fail("Invalid job option: --")
+        if not arg.startswith("-"):
+            continue
+        name, equals, value = arg.lstrip("-").partition("=")
+        name = name.lower().replace("_", "-")
+        if DENIED_FLAG.fullmatch(name):
+            fail(f"--{name} is managed by Cloud Sync or not allowed in a job.")
+        if LOCATION_FLAG.fullmatch(name):
+            value = value if equals else (options[i + 1] if i + 1 < len(options) else "")
+            if not LOCATION.fullmatch(value):
+                fail(f"--{name} must be a local path or a configured remote.")
+
+
 def publish(current, jobs, arguments, cron, record=True):
     generation = uuid.uuid4().hex
     old_pins = current.get("mounts", {})
@@ -360,6 +404,7 @@ def publish(current, jobs, arguments, cron, record=True):
         if not JOB_ID.fullmatch(ident) or len([a for a in args if not a.startswith("#")]) < 3 or any(
                 not isinstance(arg, str) or any(c in arg for c in "\r\n\0") for arg in args):
             fail("Invalid job arguments.")
+        check_arguments(args)
         old = old_pins.get(ident, {})
         pins[ident] = {path: old[path] if path in old else mount_identity(path, required) for path, required in local_paths(args)}
     per_job = schedules_from_cron(cron, arguments)
@@ -375,7 +420,7 @@ def publish(current, jobs, arguments, cron, record=True):
                 [f"removed {before[i].get('name', i)}" for i in before if i not in after] + \
                 [f"changed {after[i].get('name', i)}" for i in after if i in before and before[i] != after[i]]
         if words:
-            log_change("; ".join(words)[:200], "\n".join(f"{j.get('name', i)}: {', '.join(per_job.get(i, [])) or 'not scheduled'}"
+            log_change("; ".join(words)[:200], "\n".join(f"{one_line(j.get('name', i))}: {', '.join(per_job.get(i, [])) or 'not scheduled'}"
                                                          for i, j in after.items()))
 
 
@@ -562,7 +607,11 @@ def stop(ident):
         fail("Invalid job id.")
     pid_file = RUN / f"{ident}.pid"
     try:
-        pid = int(pid_file.read_text().split()[0])
+        fields = pid_file.read_text().split()
+        pid, ts = int(fields[0]), fields[2]
+        # Only this job's rclone: after a crash the pid file can outlive the run, and its number be reused.
+        if str(LOGS / ident / f"{ts}.log") not in Path(f"/proc/{pid}/cmdline").read_bytes().decode(errors="replace").split("\0"):
+            return {"stopped": False}
     except (OSError, ValueError, IndexError):
         return {"stopped": False}
     (RUN / f"{ident}.stop").touch()
@@ -665,6 +714,119 @@ def read_change(ident):
     return {"text": p.read_text(errors="replace")[-128 * 1024:]}
 
 
+# ---------- remotes (rclone.conf): secrets stay on the server ----------
+REMOTE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
+REMOTE_TYPE = re.compile(r"[a-z0-9]{1,32}")
+SETTING = re.compile(r"[a-z0-9_]{1,64}")
+# Settings that hold a password, key or token. The page never gets their values, only HIDDEN; it hides the same keys.
+SECRET_SETTING = re.compile(r"pass|secret|token|(^|_)key$|_pem$|sas_url|credentials|connection_string")
+HIDDEN = "(hidden)"
+
+
+def rclone_remotes():
+    if not CONF.exists():
+        return {}
+    result = subprocess.run(["rclone", "--config", str(CONF), "config", "dump"], capture_output=True, text=True, timeout=60)
+    if result.returncode:
+        fail("rclone could not read the remotes." + (f" {result.stderr.strip().splitlines()[-1]}" if result.stderr.strip() else ""))
+    data = json.loads(result.stdout.strip() or "{}")
+    return data if isinstance(data, dict) else {}
+
+
+def remotes():
+    need_root()
+    return {name: {k: HIDDEN if k != "type" and v != "" and SECRET_SETTING.search(k) else v for k, v in section.items()}
+            for name, section in rclone_remotes().items() if isinstance(section, dict)}
+
+
+def check_setting(key, value):
+    if not SETTING.fullmatch(key) or key == "type":
+        fail(f'Setting name "{key}" is not valid (use a-z, 0-9 and _).')
+    if not isinstance(value, str) or any(c in value for c in "\r\n\0"):
+        fail(f"Setting {key} cannot contain line breaks.")
+    if value[:1] in ("'", '"', "`"):
+        fail(f"Setting {key} cannot start with a quote character.")
+    if re.search(r"\s[#;]", value):
+        fail(f'Setting {key} cannot contain " #" or " ;".')
+
+
+def obscure(value):
+    result = subprocess.run(["rclone", "obscure", "-"], input=value + "\n", capture_output=True, text=True, timeout=30)
+    out = result.stdout.strip()
+    if result.returncode or not out or re.search(r"\s", out):
+        fail("rclone could not obscure the password.")
+    return out
+
+
+def write_remotes(sections):
+    text = ""
+    for name, section in sections.items():
+        if not REMOTE_NAME.fullmatch(name):
+            fail(f'Remote "{one_line(name)}" has a name Cloud Sync can\'t write. Rename it in {CONF} first.')
+        text += f"[{name}]\ntype = {section.get('type', '')}\n"
+        for key, value in section.items():
+            if key != "type" and value not in (None, ""):
+                text += f"{key} = {value}\n"
+        text += "\n"
+    os.replace(stage(CONF, text.encode(), 0o600), CONF)
+
+
+def save_remote(data):
+    """data: { name, type, isNew, set: {key: value}, secrets: {key: password to obscure}, remove: [key] }. Settings not
+    mentioned keep their values, and a HIDDEN value keeps the stored secret, so the page never needs it."""
+    need_root()
+    if not isinstance(data, dict):
+        fail("Invalid remote settings.")
+    name, rtype, is_new = data.get("name"), data.get("type"), data.get("isNew") is True
+    values, secrets, remove = data.get("set") or {}, data.get("secrets") or {}, data.get("remove") or []
+    if not isinstance(name, str) or not REMOTE_NAME.fullmatch(name):
+        fail("Remote name must start with a letter or digit and use only letters, digits, . _ - (max 64).")
+    if not isinstance(rtype, str) or not REMOTE_TYPE.fullmatch(rtype):
+        fail("Remote type is not valid.")
+    if not isinstance(values, dict) or not isinstance(secrets, dict) or not isinstance(remove, list):
+        fail("Invalid remote settings.")
+    with lock_jobs():
+        sections = rclone_remotes()
+        if is_new and name in sections:
+            fail(f'A remote called "{name}" already exists.')
+        if not is_new and name not in sections:
+            fail(f'Remote "{name}" no longer exists.')
+        section = {"type": rtype} if is_new else dict(sections[name])
+        for key in remove:
+            check_setting(key, "")
+            section.pop(key, None)
+        for key, value in values.items():
+            value = value.strip() if isinstance(value, str) else value
+            check_setting(key, value)
+            if value == HIDDEN:
+                continue
+            if value == "":
+                section.pop(key, None)
+            else:
+                section[key] = value
+        for key, value in secrets.items():
+            if not value:
+                continue
+            check_setting(key, "x")
+            if not isinstance(value, str) or any(c in value for c in "\r\n\0"):
+                fail("Password cannot contain line breaks.")
+            section[key] = obscure(value)
+        section["type"] = rtype
+        sections[name] = section
+        write_remotes(sections)
+    return {"saved": True}
+
+
+def delete_remote(name):
+    need_root()
+    with lock_jobs():
+        sections = rclone_remotes()
+        if name in sections:
+            del sections[name]
+            write_remotes(sections)
+    return {"deleted": True}
+
+
 def env():
     rclone = shutil.which("rclone") or ""
     version = ""
@@ -752,6 +914,13 @@ def main(args):
         return changes(int(args[1]))
     if len(args) == 2 and args[0] == "change":
         return read_change(args[1])
+    if args == ["remotes"]:
+        return remotes()
+    if args == ["save-remote"]:
+        need_root()
+        return save_remote(json.loads(sys.stdin.read(1024 * 1024)))
+    if len(args) == 2 and args[0] == "delete-remote":
+        return delete_remote(args[1])
     fail("Unknown command.")
 
 
