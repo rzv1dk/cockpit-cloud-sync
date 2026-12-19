@@ -4,6 +4,12 @@ rclone backup and sync jobs on a schedule (systemd timers), managed from [Cockpi
 
 > **Testing status:** automated tests cover the job runner run end to end against a stand-in rclone (copy, dry run, failures, log pruning, two-way sync, paused schedules, overlap, pinned filesystems and unmounted fstab entries), and every page opened in headless Chrome with sample data. It has not yet been used against real cloud storage in a real Cockpit session.
 
+## Shared with the other plugins
+
+- **Version and one-click update in the title bar.** Next to the version number, the title bar shows whether it is the newest on GitHub (the latest release, or the main branch when that is newer). When it isn't, **Update to vX.Y.Z** installs it, with the progress in a dialog, then **Reload to finish update**. The check is kept for an hour. One-click updates need [Updates](https://github.com/rzv1dk/cockpit-updates), which installs the collection's installer.
+- **Keep logs.** Every change is recorded, with who made it, in `/var/log/cockpit-cloud-sync`. On the Logs page, choose how long records are kept (7 days to a year, or forever; 90 days unless changed): older ones are deleted automatically. **Clear logs** deletes them all now and keeps one record saying who cleared them.
+- **Export and import settings** (Settings): the backup and sync jobs, to keep or to load on another server. Remotes' credentials aren't included, and imported jobs start switched off.
+
 ## Pages
 
 - **Overview:** status tiles (jobs, the last 24 hours, remotes, schedules), recent activity and the next scheduled runs, buttons to create a backup, restore, sync or remote, and the version panel, in the same layout as every plugin in the collection. At the bottom, **Cloud Sync version** shows the installed version and the newest on GitHub (the latest release, or the main branch if newer); when there is a newer one, **Update now** installs it with the Updates plugin's installer and offers **Reload Cockpit**. Updating needs [Updates](https://github.com/rzv1dk/cockpit-updates) installed.

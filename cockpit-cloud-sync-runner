@@ -85,6 +85,89 @@ def acting_user():
     return "an administrator"
 
 
+# ---------- Log retention: change records older than the chosen number of days are deleted (the same in every plugin) ----------
+KEEP_CHOICES = (7, 30, 90, 180, 365, 0)  # days; 0 keeps everything
+KEEP_DEFAULT = 90
+RECORD_NAME = re.compile(r"(\d{8}T\d{6}Z)-[0-9a-f]{8}")
+
+
+class LogSettingError(ValueError, RuntimeError):
+    """A refused log setting (a ValueError and a RuntimeError, so every helper reports it as a message)."""
+
+
+def keep_days():
+    try:
+        days = int((LOGS / ".keep-days").read_text().strip())
+    except (OSError, ValueError):
+        return KEEP_DEFAULT
+    return days if days in KEEP_CHOICES else KEEP_DEFAULT
+
+
+def change_records(older_than_days=None):
+    """This plugin's change records (ID.json and ID.log), optionally only those older than a number of days."""
+    if not LOGS.is_dir():
+        return []
+    cutoff = None
+    if older_than_days:
+        cutoff = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=older_than_days)).strftime("%Y%m%dT%H%M%SZ")
+    found = []
+    for path in LOGS.iterdir():
+        match = RECORD_NAME.fullmatch(path.stem)
+        if match and path.suffix in (".json", ".log") and not path.is_symlink() and path.is_file() and (cutoff is None or match.group(1) < cutoff):
+            found.append(path)
+    return sorted(found)
+
+
+def remove_records(paths):
+    removed = set()
+    for path in paths:
+        try:
+            path.unlink()
+            removed.add(path.stem)
+        except OSError:
+            pass
+    return len(removed)
+
+
+def prune_logs():
+    """Delete records older than the retention setting; run after each new record, so the folder never grows forever.
+    Cloud Sync also deletes each job's run logs (LOGS/JOB/TIME.log) older than that."""
+    days = keep_days()
+    if not days:
+        return 0
+    removed = remove_records(change_records(days))
+    cutoff = time.time() - days * 86400
+    for folder in LOGS.iterdir() if LOGS.is_dir() else []:
+        if JOB_ID.fullmatch(folder.name) and folder.is_dir() and not folder.is_symlink():
+            for log in folder.glob("*.log"):
+                with contextlib.suppress(OSError):
+                    if TS_RE.fullmatch(log.stem) and stat.S_ISREG(log.lstat().st_mode) and log.lstat().st_mtime < cutoff:
+                        log.unlink()
+    return removed
+
+
+def logs_info():
+    return {"keepDays": keep_days(), "choices": list(KEEP_CHOICES), "records": len({p.stem for p in change_records()})}
+
+
+def logs_keep(value):
+    if not str(value).isdigit() or int(value) not in KEEP_CHOICES:
+        raise LogSettingError("Keep logs for 7, 30, 90, 180 or 365 days, or 0 to keep them all.")
+    days = int(value)
+    LOGS.mkdir(parents=True, exist_ok=True, mode=0o750)
+    (LOGS / ".keep-days").write_text(f"{days}\n")
+    removed = prune_logs()
+    log_change("log retention changed", ("Keep logs for " + (f"{days} days" if days else "ever") + f". {removed} older records deleted."))
+    return {**logs_info(), "removed": removed}
+
+
+def logs_clear():
+    """Delete every change record of this plugin, then record that it was done (so clearing is never silent)."""
+    removed = remove_records(change_records())
+    log_change("logs cleared", f"{removed} records deleted.")
+    return {**logs_info(), "removed": removed}
+
+
 def log_change(action, details):
     """A change record: shown in Cloud Sync's Logs and in Updates > Logs."""
     with contextlib.suppress(OSError):
@@ -95,6 +178,7 @@ def log_change(action, details):
         (LOGS / f"{ident}.log").write_text(f"{action}\nBy: {user}\nAt: {now.astimezone().isoformat(timespec='seconds')}\n\n{details.rstrip()}\n")
         (LOGS / f"{ident}.json").write_text(json.dumps({"id": ident, "action": f"Cloud Sync: {action}", "status": "ok",
                                                         "started": now.isoformat(), "finished": now.isoformat(), "user": user}))
+        prune_logs()
 
 
 # ---------- mounts: never copy into, or delete from, an empty mount point ----------
@@ -612,6 +696,14 @@ def setup():
 def main(args):
     if args == ["version"]:
         return {"version": RUNNER_VERSION}
+    if args == ["logs-info"]:
+        return logs_info()
+    if len(args) == 2 and args[0] == "logs-keep":
+        need_root()
+        return logs_keep(args[1])
+    if args == ["logs-clear"]:
+        need_root()
+        return logs_clear()
     if args == ["env"]:
         return env()
     if args == ["status"]:

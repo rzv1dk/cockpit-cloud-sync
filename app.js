@@ -410,7 +410,7 @@ function render() {
     document.getElementById("app").replaceChildren(
         h("header", { class: "topbar" },
             h("div", { class: "brand", title: `Cloud Sync ${CS.PLUGIN_VERSION}` }, h("span", { class: "logo" }, icon("logo")), "Cloud Sync",
-                h("span", { class: "sub" }, `v${CS.PLUGIN_VERSION}`)),
+                h("span", { class: "sub" }, `v${CS.PLUGIN_VERSION}`), typeof PluginUpdate === "undefined" || S.admin !== true ? null : PluginUpdate.badge({ name: "Cloud Sync", repo: "rzv1dk/cockpit-cloud-sync", installer: "cloud-sync", version: CS.PLUGIN_VERSION, versionFile: "VERSION" })),
             h("span", { class: "spacer" }),
             running ? h("span", { class: "chip" }, h("span", { class: "spin" }), `${running} running`) : null,
             adminChip,
@@ -606,6 +606,37 @@ PAGES.jobs = () => {
                     btn("New sync", () => jobModal(null, "sync"), { ic: "sync" }))))),
     ];
 };
+
+/* Export: the jobs as they are saved, and the remotes they use (names and types only, never credentials). */
+async function exportCloudSync() {
+    const jobs = await CS.loadJobs(), remotes = await CS.loadRemotes();
+    const used = [...new Set(jobs.flatMap(j => [j.src?.remote, j.dst?.remote]).filter(Boolean))].sort();
+    return { plugin: "cloud-sync", version: CS.PLUGIN_VERSION, exported: new Date().toISOString(), jobs,
+        remotes: used.map(name => ({ name, type: remotes[name]?.type || "" })) };
+}
+/* Import: new jobs are added switched off; a job with a name that is already here is skipped, or replaced (keeping its
+   id, history and on or off state) when asked. Each is checked as when it's saved on the page. */
+async function importCloudSync(data, replace) {
+    if (!Array.isArray(data.jobs) || data.jobs.length > 500) throw new Error("This isn't a Cloud Sync export.");
+    const remotes = await CS.loadRemotes();
+    const result = { created: [], updated: [], skipped: [], failed: [] };
+    await saveJobs(list => {
+        const next = [...list];
+        for (const raw of data.jobs) {
+            const name = typeof raw?.name === "string" ? raw.name.slice(0, 120) : "";
+            const at = next.findIndex(j => j.name === name);
+            if (!name) { result.failed.push({ name: "(no name)", error: "A job needs a name." }); continue }
+            if (at >= 0 && !replace) { result.skipped.push(name); continue }
+            const job = at >= 0 ? { ...raw, id: next[at].id, enabled: next[at].enabled, updated: nowSec() }
+                : { ...raw, id: CS.newId(), enabled: false, created: nowSec(), updated: nowSec() };
+            try { CS.jobArgs(job, remotes) }
+            catch (e) { result.failed.push({ name, error: e.message || String(e) }); continue }
+            if (at >= 0) { next[at] = job; result.updated.push(name) } else { next.push(job); result.created.push(name) }
+        }
+        return next;
+    });
+    return result;
+}
 
 async function saveJobs(mutate) {
     const current = await CS.loadJobs();
@@ -1054,7 +1085,8 @@ function remoteModal(name) {
 
 PAGES.logs = () => {
     const [banners, ready] = gate();
-    const head = pageHead("Logs", "Each job's run logs, and every change made to jobs and schedules with who made it.");
+    const head = [pageHead("Logs", "Each job's run logs, and every change made to jobs and schedules with who made it."),
+        h("p", { class: "help zone-note" }, `Times are in the server's time zone, ${tzLabel()}.`)];
     if (!ready) return [head, banners];
     if (!S.status) return [head, banners, errBanner("status") || loading()];
     const f = S.logf;
@@ -1101,6 +1133,7 @@ PAGES.logs = () => {
                         h("td", { class: "act" }, r.logAvailable ? btn("View", null, { kind: "small" }) : h("span", { class: "muted" }, "No log file")))))
             ) : h("div", { class: "empty" }, f.showHistory ? "No runs match these filters." : "No retained log files match these filters.")),
         changesPanel(),
+        h("div", { class: "panel" }, h("div", { class: "panel-title" }, icon("log"), "Keep logs"), h("div", { class: "panel-body" }, Kit.logControls({ name: "Cloud Sync", helper: ["/usr/local/sbin/cockpit-cloud-sync-runner"], onChange: () => void load() }))),
     ];
 };
 
@@ -1201,6 +1234,14 @@ PAGES.settings = () => {
                 h("p", {}, "When a backup or sync job fails, Updates' notifications can tell you, with the other plugins' alerts (Updates > Settings > Notifications)."),
                 e.notify === false ? h("p", { class: "muted" }, "Updates' notification helper isn't installed; update Updates to add it.") : null,
                 h("div", { class: "row" }, btn("Open Notifications", () => cockpit.jump("/cockpit-updates/settings"))))),
+        h("div", { class: "panel" },
+            h("div", { class: "panel-title" }, icon("download"), "Export and import"),
+            h("div", { class: "panel-body" },
+                h("p", {}, "Save the backup and sync jobs to a file, to keep or to load on another server. Remotes' credentials aren't included: the file lists the remotes the jobs use, which must be set up on the other server with the same names."),
+                Kit.settingsTransfer({ name: "Cloud Sync", plugin: "cloud-sync", filename: "cloud-sync-settings.json",
+                    exportData: exportCloudSync, importData: importCloudSync, onDone: () => void load("jobs", "status"),
+                    describe: d => `${d.jobs?.length ?? 0} ${d.jobs?.length === 1 ? "job" : "jobs"}`,
+                    note: "Imported jobs start switched off, so nothing copies or deletes until you've checked each one and turned it on." }))),
         h("div", { class: "panel" },
             h("div", { class: "panel-title" }, icon("gear"), "Components", h("span", { class: "spacer" }),
                 btn(S.busy.versions ? "Checking…" : "Refresh versions", refreshVersions, { ic: "refresh", disabled: S.busy.versions })),
