@@ -560,10 +560,10 @@ PAGES.jobs = () => {
     return [head, banners, errBanner("jobs"), errBanner("status"),
         h("div", { class: "panel" },
             h("div", { class: "toolbar" },
-                btn("Create job", () => S.remotes && Object.keys(S.remotes).length ? jobModal() : (toast("Add a remote first."), remoteModal()), { kind: "primary", ic: "plus" }),
-                btn("Run", () => sel.forEach(id => !running[id] && act(`run-${id}`, () => CS.runNow(id), null, "status")), { ic: "play", disabled: !sel.length }),
-                btn("Delete", () => deleteJobs(sel), { kind: "danger", ic: "trash", disabled: !sel.length }),
-                h("span", { class: "spacer" }), searchBox("jobs", "Search jobs")),
+                searchBox("jobs", "Search jobs"), h("span", { class: "spacer" }),
+                btn(sel.length ? `Run ${sel.length} selected` : "Run selected", () => sel.forEach(id => !running[id] && act(`run-${id}`, () => CS.runNow(id), null, "status")), { disabled: !sel.length }),
+                btn(sel.length ? `Delete ${sel.length} selected` : "Delete selected", () => deleteJobs(sel), { kind: "danger", disabled: !sel.length }),
+                btn("Create job", () => S.remotes && Object.keys(S.remotes).length ? jobModal() : (toast("Add a remote first."), remoteModal()), { kind: "primary", ic: "plus" })),
             rows.length ? h("table", { class: "grid" },
                 h("thead", {}, h("tr", {},
                     h("th", { class: "chk" }, h("input", {
@@ -582,7 +582,7 @@ PAGES.jobs = () => {
                         h("td", {},
                             h("div", { class: "row tight" }, h("span", { class: "name" }, j.name), badge(methodLabel(j), m.kind), j.opts?.dryRun ? badge("Dry run", "warn") : null),
                             h("div", { class: "route" }, locView(j.src), icon(j.method === "bisync" ? "swap" : "arrow"), locView(j.dst))),
-                        h("td", {}, (j.schedules || []).length
+                        h("td", { class: "sched" }, (j.schedules || []).length
                             ? [j.schedules.map(s => h("div", {}, CS.describe(s))), h("div", { class: "sub" }, j.enabled ? (next ? `Next: ${fmtWall(next)}` : "—") : "Paused")]
                             : h("span", { class: "muted" }, "Manual only")),
                         h("td", { class: "last" }, r ? progressView(r) : [
@@ -590,13 +590,13 @@ PAGES.jobs = () => {
                             last?.stats ? h("div", { class: "sub" }, statsText(last.stats), last.end ? ` · ${fmtDur(last.end - last.start)}` : "") : null]),
                         h("td", {}, switchIn(j.enabled, on => toggleJob(j, on), !(j.schedules || []).length, "Run on schedule")),
                         h("td", { class: "act" },
-                            r ? btn("Stop", () => act(`stop-${j.id}`, () => CS.stop(j.id), "Stopping…", "status"), { kind: "danger", ic: "stop" })
-                                : btn("Run", () => act(`run-${j.id}`, () => CS.runNow(j.id), `${j.name} started`, "status"), { ic: "play", disabled: S.busy[`run-${j.id}`] }),
-                            iconBtn("test", "Test run (dry run – changes nothing)", () => act(`run-${j.id}`, () => CS.runNow(j.id, true), "Test run started", "status"), "", !!r),
-                            iconBtn("log", "Logs", () => { S.logf = { job: j.id, result: "" }; cockpit.location.go(["logs"]) }),
-                            iconBtn("edit", "Edit", () => jobModal(j)),
-                            iconBtn("copy", "Duplicate", () => jobModal({ ...structuredClone(j), id: CS.newId(), name: `${j.name} (copy)`, enabled: false }, null, true)),
-                            iconBtn("trash", "Delete", () => deleteJobs([j.id]), "danger", !!r)));
+                            r ? btn("Stop", () => act(`stop-${j.id}`, () => CS.stop(j.id), "Stopping…", "status"), { kind: "danger" })
+                                : btn("Run", () => act(`run-${j.id}`, () => CS.runNow(j.id), `${j.name} started`, "status"), { disabled: S.busy[`run-${j.id}`] }),
+                            btn("Test run", () => act(`run-${j.id}`, () => CS.runNow(j.id, true), "Test run started", "status"), { disabled: !!r, title: "A dry run: shows what would change, changes nothing" }),
+                            btn("Logs", () => { S.logf = { job: j.id, result: "" }; cockpit.location.go(["logs"]) }),
+                            btn("Edit", () => jobModal(j)),
+                            btn("Copy", () => jobModal({ ...structuredClone(j), id: CS.newId(), name: `${j.name} (copy)`, enabled: false }, null, true), { title: "A new job with the same settings" }),
+                            btn("Delete", () => deleteJobs([j.id]), { kind: "danger", disabled: !!r })));
                 }))
             ) : h("div", { class: "empty" }, S.q.jobs ? "No jobs match." : h("div", {},
                 h("p", {}, "No jobs yet."),
@@ -915,8 +915,8 @@ PAGES.remotes = () => {
     return [head, banners, errBanner("remotes"),
         h("div", { class: "panel" },
             h("div", { class: "toolbar" },
-                btn("Add remote", () => remoteModal(), { kind: "primary", ic: "plus" }),
-                h("span", { class: "spacer" }), searchBox("remotes", "Search remotes")),
+                searchBox("remotes", "Search remotes"), h("span", { class: "spacer" }),
+                btn("Add remote", () => remoteModal(), { kind: "primary", ic: "plus" })),
             names.length ? h("table", { class: "grid" },
                 h("thead", {}, h("tr", {}, h("th", {}, "Name"), h("th", {}, "Details"), h("th", {}, "Used by"), h("th", {}, "Connection"), h("th", {}))),
                 h("tbody", {}, names.map(n => {
@@ -933,10 +933,10 @@ PAGES.remotes = () => {
                                 : h("span", { class: "row tight" }, test.state === "ok" ? badge("Connected", "ok", test.msg) : badge("Failed", "bad", test.msg),
                                     iconBtn("refresh", "Test again", () => testRemote(n)))),
                         h("td", { class: "act" },
-                            iconBtn("folder", "Browse", () => folderBrowser({ remote: n, path: "" }, () => { })),
-                            c.type !== "crypt" ? iconBtn("info", "Storage usage", () => aboutModal(n)) : null,
-                            iconBtn("edit", "Edit", () => remoteModal(n)),
-                            iconBtn("trash", "Delete", () => deleteRemote(n, jobs), "danger")));
+                            btn("Browse", () => folderBrowser({ remote: n, path: "" }, () => { })),
+                            c.type !== "crypt" ? btn("Usage", () => aboutModal(n), { title: "Storage used and free" }) : null,
+                            btn("Edit", () => remoteModal(n)),
+                            btn("Delete", () => deleteRemote(n, jobs), { kind: "danger" })));
                 }))
             ) : h("div", { class: "empty" }, S.q.remotes ? "No remotes match." : "No remotes yet. Add the cloud account or server you want to back up to.")),
         Object.values(S.tests).some(t => t.state === "bad") ? h("div", { class: "panel" },

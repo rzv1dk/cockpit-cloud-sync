@@ -4,3 +4,4 @@ input[type=text], input[type=password], input[type=search], select, textarea {
 }
 .ov-version { margin-top: 16px; }
 .ov-create { margin-top: 16px; }
+table.grid td.sched { white-space: nowrap; }
