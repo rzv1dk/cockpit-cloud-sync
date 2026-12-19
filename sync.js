@@ -28,7 +28,7 @@ const CS = (() => {
     const RUNNER = "/usr/local/sbin/cockpit-cloud-sync-runner";
     const CRON = "";  // schedules are systemd timers since 1.5.0
     const RUNNER_VERSION = 5;
-    const PLUGIN_VERSION = "1.7.0";
+    const PLUGIN_VERSION = "1.7.1";
     const REPO = "rzv1dk/cockpit-cloud-sync";
 
     /* ---------- process helpers ---------- */
