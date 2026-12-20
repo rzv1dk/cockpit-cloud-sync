@@ -296,7 +296,8 @@ function progressView(r) {
 
 /* ---------------- remote types ---------------- */
 
-const SENSITIVE = /pass|secret|token|(^|_)key$|^key$|sas_url|credentials/;
+/* Settings that hold a password, key or token: the root helper never sends their values (only "(hidden)"). */
+const SENSITIVE = /pass|secret|token|(^|_)key$|_pem$|sas_url|credentials|connection_string/;
 const OAUTH_HELP = kind => helpText("On a computer with a web browser and rclone installed, run ",
     h("code", {}, `rclone authorize "${kind}"`), ", sign in, then paste the token it prints (the {…} part) here.");
 const TYPES = {

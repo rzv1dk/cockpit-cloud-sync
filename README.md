@@ -32,7 +32,8 @@ rclone backup and sync jobs on a schedule (systemd timers), managed from [Cockpi
 - The root helper is `cockpit-cloud-sync-runner` (Python), shipped with the plugin and installed by the installer. It runs jobs, writes their systemd timers, and keeps run history and change records. It's versioned, and the plugin reinstalls it when the version changes.
 - Each scheduled job is a systemd timer (`cockpit-cloud-sync-job-<id>.timer`), so its runs and failures are in the journal, a failed run makes its service fail, and Updates' Notifications can tell you about it. Up to 1.4, schedules were a cron file; 1.5.0 moves them to timers, and moves `/etc/cloud-sync`, `/var/lib/cloud-sync` and `/var/log/cloud-sync` to `cockpit-cloud-sync` names, the first time the helper is installed. Jobs and remotes are kept as they are.
 - **Logs** (under System) lists each job's runs with their logs, and every change to jobs and schedules with who made it. Without administrative access, Cloud Sync shows a lock screen.
-- Passwords are scrambled by rclone and written straight into a config file only root can read. They're never passed on a command line, where other users on the server could see them.
+- Passwords are scrambled by rclone and written straight into a config file only root can read. They're never passed on a command line, where other users on the server could see them. The root helper reads and writes that file, so stored passwords, keys and tokens are never sent back to the page.
+- Extra rclone options that run a program (such as `--metadata-mapper`, `--sftp-ssh` or any `--...-command`), write a file anywhere, or point a backend at another remote are refused, by the page and by the root helper, because jobs run as root.
 - Schedules use the server's local time zone.
 - You can run a job from a terminal: `sudo /usr/local/sbin/cockpit-cloud-sync-runner run <job-id> manual`. Job ids are part of their timers' names: `systemctl list-timers 'cockpit-cloud-sync-job-*'`.
 
@@ -96,7 +97,7 @@ Pausing Cloud Sync schedules persists across reboot and makes scheduled runs ski
 
 Job Logs shows runs with retained log files by default. Select **Include history without log files** to show the retained run summaries too. **Clear log files** clears completed logs for the selected job or all jobs after confirmation and keeps those summaries and job settings.
 
-The root helper (version 5) requires Python 3 and `findmnt`. It refuses a local path whose filesystem, listed in `/etc/fstab`, is not mounted, so a job never writes into an empty mount point. Local endpoints are pinned to the filesystem mounted when the job was saved: the runner rejects a changed local mount identity, so a job never copies into or deletes from an empty mount point. Upgrading from 1.4 or earlier moves everything over by itself (`sudo /usr/local/sbin/cockpit-cloud-sync-runner migrate` does it by hand); check that the expected filesystems are mounted first. Published job settings and arguments are saved together; a timer from before the last change doesn't run.
+The root helper (version 6) requires Python 3 and `findmnt`. It refuses a local path whose filesystem, listed in `/etc/fstab`, is not mounted, so a job never writes into an empty mount point. Local endpoints are pinned to the filesystem mounted when the job was saved: the runner rejects a changed local mount identity, so a job never copies into or deletes from an empty mount point. Upgrading from 1.4 or earlier moves everything over by itself (`sudo /usr/local/sbin/cockpit-cloud-sync-runner migrate` does it by hand); check that the expected filesystems are mounted first. Published job settings and arguments are saved together; a timer from before the last change doesn't run.
 
 ## Files
 
