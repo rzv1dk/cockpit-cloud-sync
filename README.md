@@ -114,6 +114,8 @@ The root helper (version 6) requires Python 3 and `findmnt`. It refuses a local 
 
 ## Releases
 
+Merging a change to `main` that raises `VERSION` publishes that version: once the tests pass, the workflow creates the `vX.Y.Z` tag and the release by itself. A push to `main` whose version already has a tag publishes nothing. Pushing a `vX.Y.Z` tag by hand still works.
+
 Pushing a tag such as `v1.3.0` runs `.github/workflows/release.yml`. It checks syntax and that `VERSION`, `sync.js` and the tag agree, runs the tests, builds `cockpit-cloud-sync-vX.Y.Z.tar.gz`, `install.sh` and `SHA256SUMS`, and publishes them as a GitHub release. Every push to `main` and every pull request runs the same checks.
 
 ## Verifying a release
